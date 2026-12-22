@@ -10,6 +10,7 @@ from typing import Protocol
 
 from .debugger import diagnose, patch_identity, test_count, test_outcomes
 from .model import Model
+from .retrieval import search
 from .sandbox import TestResult, redact_output
 from .store import RECOVERABLE, Journal
 from .workspace import apply_proposal, read_source, unified_diff, write_snapshot
@@ -135,6 +136,28 @@ class Runtime:
             error_type=type(error).__name__,
         )
 
+    @staticmethod
+    def select_context(original: dict[str, str], goal: str, locations: tuple[str, ...]):
+        if sum(len(value.encode()) for value in original.values()) <= 64 * 1024:
+            return original
+        query = " ".join((goal, *locations))
+        ranked = dict.fromkeys(
+            [location.rsplit(":", 1)[0] for location in locations]
+            + [hit.path for hit in search(original, query)]
+            + list(original)
+        )
+        chosen = {}
+        remaining = 64 * 1024
+        for path in ranked:
+            if path not in original:
+                continue
+            value = original[path]
+            size = len(value.encode())
+            if size <= remaining:
+                chosen[path] = value
+                remaining -= size
+        return chosen
+
     def repair(
         self,
         run_id: str,
@@ -164,21 +187,26 @@ class Runtime:
                 )
             for attempt in range(first_attempt, attempts + 1):
                 self.check_cancelled(root)
+                diagnosis = diagnose(result.output)
+                model_context = self.select_context(original, goal, diagnosis.locations)
                 journal.advance(
                     run_id,
                     "diagnosing",
                     attempt=attempt,
                     output=redact_output(result.output),
-                    **asdict(diagnose(result.output)),
+                    context_paths=list(model_context),
+                    **asdict(diagnosis),
                 )
                 proposal = self.model.propose(
-                    goal, original, redact_output(result.output)
+                    goal, model_context, redact_output(result.output)
                 )
                 self.check_cancelled(root)
                 fingerprint = patch_identity(proposal.edits)
                 if fingerprint in seen:
                     raise ValueError("Repeated patch")
                 seen.add(fingerprint)
+                if not proposal.edits.keys() <= model_context.keys():
+                    raise ValueError("Proposal targets files outside the model context")
                 candidate = apply_proposal(original, proposal.edits)
                 workspace = root / f"attempt-{attempt}-{uuid.uuid4().hex}"
                 write_snapshot(workspace, candidate)

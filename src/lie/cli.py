@@ -4,12 +4,15 @@ import argparse
 import hashlib
 import json
 import re
+from dataclasses import asdict
 from pathlib import Path
 
 from .model import FixtureModel, OllamaModel
+from .retrieval import search
 from .runtime import Runtime
 from .sandbox import DockerSandbox, redact_output
 from .store import Journal
+from .workspace import read_source
 
 
 def main() -> int:
@@ -30,7 +33,19 @@ def main() -> int:
     for command in ("history", "diff", "approve", "cancel"):
         detail = commands.add_parser(command)
         detail.add_argument("run_id")
+    query = commands.add_parser("search")
+    query.add_argument("repository", type=Path)
+    query.add_argument("query")
+    query.add_argument("--limit", type=int, choices=range(1, 65), default=8)
     args = parser.parse_args()
+    if args.command == "search":
+        try:
+            files = read_source(args.repository.resolve(strict=True))
+            hits = search(files, args.query, args.limit)
+        except (OSError, ValueError) as error:
+            parser.error(redact_output(str(error)))
+        print(redact_output(json.dumps([asdict(hit) for hit in hits], indent=2)))
+        return 0
     if hasattr(args, "run_id") and not re.fullmatch("[0-9a-f]{32}", args.run_id):
         parser.error("Invalid run ID")
     if args.command in {"run", "debug", "resume"}:
