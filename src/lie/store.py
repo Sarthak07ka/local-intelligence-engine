@@ -11,10 +11,17 @@ TRANSITIONS = {
     "baselining": {"diagnosing", "baseline_rejected", "failed"},
     "baseline_rejected": {"failed"},
     "diagnosing": {"verifying", "failed"},
-    "verifying": {"tested", "failed"},
+    "verifying": {"tested", "awaiting_approval", "failed"},
     "tested": {"diagnosing", "awaiting_approval", "failed"},
     "awaiting_approval": {"complete"},
 }
+
+
+RECOVERABLE = {"baselining", "diagnosing", "verifying", "tested", "recovering"}
+for state in RECOVERABLE:
+    TRANSITIONS.setdefault(state, set()).update({"recovering", "cancelled"})
+TRANSITIONS["recovering"].update({"baselining", "failed"})
+TRANSITIONS["received"].add("cancelled")
 
 
 class Journal:

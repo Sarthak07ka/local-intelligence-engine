@@ -1,7 +1,9 @@
 """Bounded local Python repair loop."""
 
+import fcntl
 import hashlib
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Protocol
@@ -9,8 +11,19 @@ from typing import Protocol
 from .debugger import diagnose, patch_identity, test_count, test_outcomes
 from .model import Model
 from .sandbox import TestResult, redact_output
-from .store import Journal
+from .store import RECOVERABLE, Journal
 from .workspace import apply_proposal, read_source, unified_diff, write_snapshot
+
+
+class RunCancelled(RuntimeError):
+    pass
+
+
+@contextmanager
+def run_lock(root: Path):
+    with (root / "worker.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
 
 
 class TestRunner(Protocol):
@@ -34,19 +47,109 @@ class Runtime:
         self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
         run_id = uuid.uuid4().hex
         journal = self.journal
-        journal.advance(run_id, "received", goal=redact_output(goal))
+        root = self.state / run_id
+        root.mkdir(mode=0o700)
+        with run_lock(root):
+            journal.advance(
+                run_id, "received", goal=redact_output(goal), attempts=attempts
+            )
+            try:
+                if not 1 <= attempts <= 5:
+                    raise ValueError("Attempts must be between one and five")
+                original = read_source(repo)
+                if not original:
+                    raise ValueError("No Python files found")
+                write_snapshot(root / "baseline", original)
+                journal.advance(
+                    run_id,
+                    "baselining",
+                    files=len(original),
+                    snapshot=patch_identity(original),
+                )
+                return self.repair(run_id, root, original, goal, attempts, 1, set())
+            except Exception as error:
+                self.record_failure(run_id, error)
+                return run_id, False
+
+    def resume(self, run_id: str) -> tuple[str, bool]:
+        root = self.state / run_id
+        with run_lock(root):
+            history = self.journal.history(run_id)
+            if not history or history[-1]["state"] not in RECOVERABLE:
+                raise ValueError("Run is not resumable")
+            baselines = [
+                event["data"] for event in history if event["state"] == "baselining"
+            ]
+            if not baselines or "snapshot" not in baselines[0]:
+                raise ValueError("Run has no sealed baseline")
+            original = read_source(root / "baseline")
+            if patch_identity(original) != baselines[0]["snapshot"]:
+                raise ValueError("Baseline snapshot integrity check failed")
+            if sum(event["state"] == "recovering" for event in history) >= 5:
+                raise ValueError("Recovery limit reached")
+            tested = [event for event in history if event["state"] == "tested"]
+            next_attempt = 1 + max(
+                (event["data"]["attempt"] for event in tested), default=0
+            )
+            seen = {
+                event["data"]["patch"] for event in tested if "patch" in event["data"]
+            }
+            initial = history[0]["data"]
+            self.journal.advance(run_id, "recovering", previous=history[-1]["state"])
+            self.journal.advance(run_id, "baselining", **baselines[0])
+            return self.repair(
+                run_id,
+                root,
+                original,
+                initial["goal"],
+                initial["attempts"],
+                next_attempt,
+                seen,
+            )
+
+    def cancel(self, run_id: str) -> None:
+        history = self.journal.history(run_id)
+        if not history or history[-1]["state"] not in RECOVERABLE | {"received"}:
+            raise ValueError("Run is not cancellable")
+        root = self.state / run_id
+        (root / "cancel.requested").touch()
         try:
-            if not 1 <= attempts <= 5:
-                raise ValueError("Attempts must be between one and five")
-            root = self.state / run_id
-            root.mkdir(mode=0o700)
-            original = read_source(repo.resolve(strict=True))
-            if not original:
-                raise ValueError("No Python files found")
-            baseline = root / "baseline"
-            write_snapshot(baseline, original)
-            journal.advance(run_id, "baselining", files=len(original))
-            result = self.sandbox.test(baseline)
+            with run_lock(root):
+                history = self.journal.history(run_id)
+                if history[-1]["state"] in RECOVERABLE | {"received"}:
+                    self.journal.advance(run_id, "cancelled")
+        except BlockingIOError:
+            # The active worker observes the durable request at its next safe boundary.
+            pass
+
+    @staticmethod
+    def check_cancelled(root: Path) -> None:
+        if (root / "cancel.requested").exists():
+            raise RunCancelled("Cancellation requested")
+
+    def record_failure(self, run_id: str, error: Exception) -> None:
+        self.journal.advance(
+            run_id,
+            "cancelled" if isinstance(error, RunCancelled) else "failed",
+            error=redact_output(str(error))[:2000],
+            error_type=type(error).__name__,
+        )
+
+    def repair(
+        self,
+        run_id: str,
+        root: Path,
+        original: dict[str, str],
+        goal: str,
+        attempts: int,
+        first_attempt: int,
+        seen: set[str],
+    ) -> tuple[str, bool]:
+        journal = self.journal
+        try:
+            self.check_cancelled(root)
+            result = self.sandbox.test(root / "baseline")
+            self.check_cancelled(root)
             count = test_count(result.output)
             baseline_outcomes = test_outcomes(result.output)
             if result.returncode != 1 or not count or len(baseline_outcomes) != count:
@@ -59,8 +162,8 @@ class Runtime:
                 raise ValueError(
                     "Expected a failing unittest baseline with at least one test"
                 )
-            seen = set()
-            for attempt in range(1, attempts + 1):
+            for attempt in range(first_attempt, attempts + 1):
+                self.check_cancelled(root)
                 journal.advance(
                     run_id,
                     "diagnosing",
@@ -71,12 +174,13 @@ class Runtime:
                 proposal = self.model.propose(
                     goal, original, redact_output(result.output)
                 )
+                self.check_cancelled(root)
                 fingerprint = patch_identity(proposal.edits)
                 if fingerprint in seen:
                     raise ValueError("Repeated patch")
                 seen.add(fingerprint)
                 candidate = apply_proposal(original, proposal.edits)
-                workspace = root / f"attempt-{attempt}"
+                workspace = root / f"attempt-{attempt}-{uuid.uuid4().hex}"
                 write_snapshot(workspace, candidate)
                 journal.advance(
                     run_id,
@@ -87,15 +191,8 @@ class Runtime:
                     hypothesis=redact_output(proposal.hypothesis),
                 )
                 result = self.sandbox.test(workspace)
+                self.check_cancelled(root)
                 outcomes = test_outcomes(result.output)
-                journal.advance(
-                    run_id,
-                    "tested",
-                    attempt=attempt,
-                    returncode=result.returncode,
-                    output=redact_output(result.output),
-                    outcomes=outcomes,
-                )
                 required = {
                     name
                     for name, outcome in baseline_outcomes.items()
@@ -114,17 +211,23 @@ class Runtime:
                         "awaiting_approval",
                         attempt=attempt,
                         tests=test_count(result.output),
+                        returncode=result.returncode,
+                        outcomes=outcomes,
                         output=redact_output(result.output),
                         patch=patch,
                         digest=digest,
                     )
                     return run_id, True
+                journal.advance(
+                    run_id,
+                    "tested",
+                    attempt=attempt,
+                    returncode=result.returncode,
+                    output=redact_output(result.output),
+                    outcomes=outcomes,
+                    patch=fingerprint,
+                )
             raise ValueError("Verification did not pass within the retry budget")
         except Exception as error:
-            journal.advance(
-                run_id,
-                "failed",
-                error=redact_output(str(error))[:2000],
-                error_type=type(error).__name__,
-            )
+            self.record_failure(run_id, error)
             return run_id, False

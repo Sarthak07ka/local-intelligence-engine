@@ -100,3 +100,121 @@ def test_real_docker_repair(tmp_path):
     assert history[-1]["data"]["tests"] == 2
     assert "OK" in history[-1]["data"]["output"]
     assert "return a - b" in (FIXTURE / "calculator.py").read_text()
+
+
+def test_resume_after_interrupted_candidate(tmp_path):
+    class InterruptedRunner(RecordedRunner):
+        def test(self, workspace):
+            if workspace.name.startswith("attempt-"):
+                raise KeyboardInterrupt
+            return super().test(workspace)
+
+    runtime = Runtime(tmp_path, FixtureModel(), InterruptedRunner())
+    with pytest.raises(KeyboardInterrupt):
+        runtime.run(FIXTURE, "Repair addition", attempts=1)
+    run_id = next(path.name for path in tmp_path.iterdir() if path.is_dir())
+    assert runtime.journal.history(run_id)[-1]["state"] == "verifying"
+    recovered = Runtime(tmp_path, FixtureModel(), RecordedRunner())
+    assert recovered.resume(run_id) == (run_id, True)
+    assert "recovering" in {
+        event["state"] for event in recovered.journal.history(run_id)
+    }
+
+
+def test_cancel_after_interrupted_baseline(tmp_path):
+    class InterruptedRunner:
+        def test(self, workspace):
+            raise KeyboardInterrupt
+
+    runtime = Runtime(tmp_path, FixtureModel(), InterruptedRunner())
+    with pytest.raises(KeyboardInterrupt):
+        runtime.run(FIXTURE, "Repair addition")
+    run_id = next(path.name for path in tmp_path.iterdir() if path.is_dir())
+    runtime.cancel(run_id)
+    assert runtime.journal.history(run_id)[-1]["state"] == "cancelled"
+    with pytest.raises(ValueError, match="not resumable"):
+        runtime.resume(run_id)
+
+
+def test_state_inside_source_rejected_before_writes(tmp_path):
+    state = tmp_path / "state"
+    runtime = Runtime(state, FixtureModel(), RecordedRunner())
+    with pytest.raises(ValueError, match="outside"):
+        runtime.run(tmp_path, "Repair addition")
+    assert not state.exists()
+
+
+def test_skipped_original_failure_is_not_verified(tmp_path):
+    class SkipRunner(RecordedRunner):
+        def test(self, workspace):
+            result = super().test(workspace)
+            if result.returncode == 0:
+                return SandboxResult(
+                    0,
+                    result.output.replace(
+                        "test_addition (suite.Tests.test_addition) ... ok",
+                        "test_addition (suite.Tests.test_addition) ... skipped 'skip'",
+                    ),
+                )
+            return result
+
+    runtime = Runtime(tmp_path, FixtureModel(), SkipRunner())
+    run, passed = runtime.run(FIXTURE, "Repair addition", attempts=1)
+    assert not passed
+    assert runtime.journal.history(run)[-2]["state"] == "tested"
+
+
+def test_real_docker_recovery(tmp_path):
+    if not shutil.which("docker") and not os.getenv("LIE_REQUIRE_DOCKER"):
+        pytest.skip("Docker CLI unavailable")
+
+    class InterruptedDocker(DockerSandbox):
+        def test(self, workspace):
+            if workspace.name.startswith("attempt-"):
+                raise KeyboardInterrupt
+            return super().test(workspace)
+
+    with pytest.raises(KeyboardInterrupt):
+        Runtime(tmp_path, FixtureModel(), InterruptedDocker()).run(
+            FIXTURE, "Repair addition", attempts=1
+        )
+    run_id = next(path.name for path in tmp_path.iterdir() if path.is_dir())
+    runtime = Runtime(tmp_path, FixtureModel(), DockerSandbox())
+    assert runtime.resume(run_id) == (run_id, True)
+    assert runtime.journal.history(run_id)[-1]["data"]["tests"] == 2
+
+
+def test_real_docker_permissions(tmp_path, monkeypatch):
+    if not shutil.which("docker") and not os.getenv("LIE_REQUIRE_DOCKER"):
+        pytest.skip("Docker CLI unavailable")
+    from lie.workspace import write_snapshot
+
+    marker = tmp_path / "host-canary"
+    marker.write_text("private")
+    monkeypatch.setenv("LIE_TEST_SECRET", "canary-private-value")
+    test = """
+import os
+from pathlib import Path
+import socket
+import unittest
+
+class Boundaries(unittest.TestCase):
+    def test_permissions(self):
+        self.assertNotEqual(os.geteuid(), 0)
+        self.assertNotIn("LIE_TEST_SECRET", os.environ)
+        self.assertFalse(Path("/var/run/docker.sock").exists())
+        self.assertFalse(Path(HOST_MARKER).exists())
+        self.assertEqual(socket.if_nameindex(), [(1, "lo")])
+        with self.assertRaises(OSError):
+            Path("/workspace/change.txt").write_text("blocked")
+        with self.assertRaises(OSError):
+            Path("/change.txt").write_text("blocked")
+        Path("/tmp/allowed.txt").write_text("allowed")
+"""
+    work = tmp_path / "snapshot"
+    write_snapshot(
+        work, {"test_boundaries.py": test.replace("HOST_MARKER", repr(str(marker)))}
+    )
+    result = DockerSandbox().test(work)
+    assert result.returncode == 0, result.output
+    assert "Ran 1 test" in result.output
