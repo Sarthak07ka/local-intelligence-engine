@@ -7,7 +7,7 @@ import re
 from dataclasses import asdict
 from pathlib import Path
 
-from . import memory_cli
+from . import memory_cli, research_cli
 from .gateway import LocalGateway
 from .model import FixtureModel
 from .retrieval import search
@@ -44,10 +44,12 @@ def main() -> int:
     query.add_argument("query")
     query.add_argument("--limit", type=int, choices=range(1, 65), default=8)
     memory_cli.register(commands)
+    research_cli.register(commands)
     args = parser.parse_args()
-    if args.command == "memory":
+    if args.command in {"memory", "research"}:
         try:
-            memory_cli.run(args)
+            module = memory_cli if args.command == "memory" else research_cli
+            module.run(args)
         except (OSError, ValueError, KeyError) as error:
             parser.error(redact_output(str(error)))
         return 0
