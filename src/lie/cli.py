@@ -7,6 +7,7 @@ import re
 from dataclasses import asdict
 from pathlib import Path
 
+from . import memory_cli
 from .model import FixtureModel, OllamaModel
 from .retrieval import search
 from .runtime import Runtime
@@ -37,7 +38,14 @@ def main() -> int:
     query.add_argument("repository", type=Path)
     query.add_argument("query")
     query.add_argument("--limit", type=int, choices=range(1, 65), default=8)
+    memory_cli.register(commands)
     args = parser.parse_args()
+    if args.command == "memory":
+        try:
+            memory_cli.run(args)
+        except (OSError, ValueError, KeyError) as error:
+            parser.error(redact_output(str(error)))
+        return 0
     if args.command == "search":
         try:
             files = read_source(args.repository.resolve(strict=True))
