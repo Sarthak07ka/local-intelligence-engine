@@ -1,0 +1,17 @@
+name: Test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e '.[dev]'
+      - run: ruff check .
+      - run: docker pull python:3.12-slim
+      - run: LIE_REQUIRE_DOCKER=1 pytest -q
+      - run: lie --state "${RUNNER_TEMP}/lie-demo" debug fixtures/calculator "Repair addition" --fixture-model

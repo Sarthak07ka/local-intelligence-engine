@@ -1,0 +1,90 @@
+"""Command line entry point."""
+
+import argparse
+import hashlib
+import json
+import re
+from pathlib import Path
+
+from .model import FixtureModel, OllamaModel
+from .runtime import Runtime
+from .sandbox import DockerSandbox, redact_output
+from .store import Journal
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="lie")
+    parser.add_argument("--state", type=Path, default=Path.home() / ".lie")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in ("run", "debug"):
+        run = commands.add_parser(command)
+        run.add_argument("repository", type=Path)
+        run.add_argument("goal")
+        model = run.add_mutually_exclusive_group(required=True)
+        model.add_argument("--fixture-model", action="store_true")
+        model.add_argument("--ollama-model")
+        run.add_argument("--attempts", type=int, choices=range(1, 6), default=5)
+    for command in ("history", "diff", "approve"):
+        detail = commands.add_parser(command)
+        detail.add_argument("run_id")
+    args = parser.parse_args()
+    if args.command in {"run", "debug"}:
+        model = FixtureModel() if args.fixture_model else OllamaModel(args.ollama_model)
+        runtime = Runtime(args.state, model, DockerSandbox())
+        try:
+            run_id, verified = runtime.run(args.repository, args.goal, args.attempts)
+        except (OSError, ValueError) as error:
+            parser.error(redact_output(str(error)))
+        history = runtime.journal.history(run_id)
+        result = history[-1]
+        data = {key: value for key, value in result["data"].items() if key != "patch"}
+        print(
+            json.dumps({"run_id": run_id, "result": result | {"data": data}}, indent=2)
+        )
+        if verified:
+            print(redact_output(result["data"]["patch"]), end="")
+        return 0 if verified else 1
+
+    if not re.fullmatch("[0-9a-f]{32}", args.run_id):
+        parser.error("Invalid run ID")
+    if not (args.state / "runs.sqlite").is_file():
+        parser.error("No run journal found")
+    journal = Journal(args.state / "runs.sqlite")
+    history = journal.history(args.run_id)
+    if not history:
+        parser.error("Unknown run ID")
+    if args.command == "history":
+        print(redact_output(json.dumps(history, indent=2)))
+    elif args.command == "diff":
+        if history[-1]["state"] not in {"awaiting_approval", "complete"}:
+            parser.error("No verified diff")
+        print(
+            redact_output(
+                next(
+                    event["data"]["patch"]
+                    for event in history
+                    if event["state"] == "awaiting_approval"
+                )
+            ),
+            end="",
+        )
+    elif args.command == "approve":
+        if history[-1]["state"] != "awaiting_approval":
+            parser.error("Run is not awaiting approval")
+        artifact = history[-1]["data"]
+        patch = artifact["patch"].encode()
+        digest = hashlib.sha256(patch).hexdigest()
+        if digest != artifact["digest"]:
+            parser.error("Verified diff integrity check failed")
+        path = args.state / args.run_id / "repair.diff"
+        try:
+            with path.open("xb") as stream:
+                stream.write(patch)
+        except FileExistsError:
+            if path.is_symlink() or not path.is_file() or path.read_bytes() != patch:
+                parser.error("Existing export does not match the verified diff")
+        journal.advance(
+            args.run_id, "complete", action="approved_patch_export", digest=digest
+        )
+        print(path)
+    return 0

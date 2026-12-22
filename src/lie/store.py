@@ -1,0 +1,69 @@
+"""Append-only run journal with transactional transitions."""
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+
+TRANSITIONS = {
+    None: {"received"},
+    "received": {"baselining", "failed"},
+    "baselining": {"diagnosing", "baseline_rejected", "failed"},
+    "baseline_rejected": {"failed"},
+    "diagnosing": {"verifying", "failed"},
+    "verifying": {"tested", "failed"},
+    "tested": {"diagnosing", "awaiting_approval", "failed"},
+    "awaiting_approval": {"complete"},
+}
+
+
+class Journal:
+    def __init__(self, path: Path):
+        self.path = path
+        with self.connect() as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS events (
+                    sequence INTEGER PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    payload TEXT NOT NULL
+                )
+            """)
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS events_run ON events(run_id, sequence)"
+            )
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(self.path, isolation_level=None)
+        try:
+            yield db
+        finally:
+            db.close()
+
+    def advance(self, run_id: str, state: str, **payload) -> None:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            previous = db.execute(
+                "SELECT state FROM events WHERE run_id = ? ORDER BY sequence DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            if state not in TRANSITIONS.get(previous[0] if previous else None, set()):
+                raise ValueError(f"Invalid transition to {state}")
+            db.execute(
+                "INSERT INTO events(run_id, state, payload) VALUES (?, ?, ?)",
+                (run_id, state, json.dumps(payload)),
+            )
+            db.commit()
+
+    def history(self, run_id: str) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT state, at, payload FROM events WHERE run_id = ? ORDER BY sequence",
+                (run_id,),
+            ).fetchall()
+        return [
+            {"state": state, "at": at, "data": json.loads(payload)}
+            for state, at, payload in rows
+        ]

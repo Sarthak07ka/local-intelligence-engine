@@ -1,0 +1,130 @@
+"""Bounded local Python repair loop."""
+
+import hashlib
+import uuid
+from dataclasses import asdict
+from pathlib import Path
+from typing import Protocol
+
+from .debugger import diagnose, patch_identity, test_count, test_outcomes
+from .model import Model
+from .sandbox import TestResult, redact_output
+from .store import Journal
+from .workspace import apply_proposal, read_source, unified_diff, write_snapshot
+
+
+class TestRunner(Protocol):
+    def test(self, workspace: Path) -> TestResult: ...
+
+
+class Runtime:
+    def __init__(self, state: Path, model: Model, sandbox: TestRunner):
+        self.state = state.resolve()
+        self.model = model
+        self.sandbox = sandbox
+
+    @property
+    def journal(self) -> Journal:
+        return Journal(self.state / "runs.sqlite")
+
+    def run(self, repo: Path, goal: str, attempts: int = 5) -> tuple[str, bool]:
+        repo = repo.resolve(strict=True)
+        if self.state.is_relative_to(repo):
+            raise ValueError("State must be outside the source repository")
+        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        run_id = uuid.uuid4().hex
+        journal = self.journal
+        journal.advance(run_id, "received", goal=redact_output(goal))
+        try:
+            if not 1 <= attempts <= 5:
+                raise ValueError("Attempts must be between one and five")
+            root = self.state / run_id
+            root.mkdir(mode=0o700)
+            original = read_source(repo.resolve(strict=True))
+            if not original:
+                raise ValueError("No Python files found")
+            baseline = root / "baseline"
+            write_snapshot(baseline, original)
+            journal.advance(run_id, "baselining", files=len(original))
+            result = self.sandbox.test(baseline)
+            count = test_count(result.output)
+            baseline_outcomes = test_outcomes(result.output)
+            if result.returncode != 1 or not count or len(baseline_outcomes) != count:
+                journal.advance(
+                    run_id,
+                    "baseline_rejected",
+                    returncode=result.returncode,
+                    output=redact_output(result.output),
+                )
+                raise ValueError(
+                    "Expected a failing unittest baseline with at least one test"
+                )
+            seen = set()
+            for attempt in range(1, attempts + 1):
+                journal.advance(
+                    run_id,
+                    "diagnosing",
+                    attempt=attempt,
+                    output=redact_output(result.output),
+                    **asdict(diagnose(result.output)),
+                )
+                proposal = self.model.propose(
+                    goal, original, redact_output(result.output)
+                )
+                fingerprint = patch_identity(proposal.edits)
+                if fingerprint in seen:
+                    raise ValueError("Repeated patch")
+                seen.add(fingerprint)
+                candidate = apply_proposal(original, proposal.edits)
+                workspace = root / f"attempt-{attempt}"
+                write_snapshot(workspace, candidate)
+                journal.advance(
+                    run_id,
+                    "verifying",
+                    attempt=attempt,
+                    patch=fingerprint,
+                    plan=redact_output(proposal.plan),
+                    hypothesis=redact_output(proposal.hypothesis),
+                )
+                result = self.sandbox.test(workspace)
+                outcomes = test_outcomes(result.output)
+                journal.advance(
+                    run_id,
+                    "tested",
+                    attempt=attempt,
+                    returncode=result.returncode,
+                    output=redact_output(result.output),
+                    outcomes=outcomes,
+                )
+                required = {
+                    name
+                    for name, outcome in baseline_outcomes.items()
+                    if outcome in {"ok", "FAIL", "ERROR"}
+                }
+                if (
+                    result.returncode == 0
+                    and required
+                    and len(outcomes) == test_count(result.output)
+                    and all(outcomes.get(name) == "ok" for name in required)
+                ):
+                    patch = unified_diff(original, candidate)
+                    digest = hashlib.sha256(patch.encode()).hexdigest()
+                    journal.advance(
+                        run_id,
+                        "awaiting_approval",
+                        attempt=attempt,
+                        tests=test_count(result.output),
+                        output=redact_output(result.output),
+                        patch=patch,
+                        digest=digest,
+                    )
+                    return run_id, True
+            raise ValueError("Verification did not pass within the retry budget")
+        except Exception as error:
+            journal.advance(
+                run_id,
+                "failed",
+                error=redact_output(str(error))[:2000],
+                error_type=type(error).__name__,
+            )
+            return run_id, False

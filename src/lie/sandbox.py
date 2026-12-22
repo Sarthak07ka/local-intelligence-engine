@@ -1,0 +1,131 @@
+"""Docker is the only production test executor."""
+
+import os
+import re
+import subprocess
+import tempfile
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class TestResult:
+    returncode: int
+    output: str
+
+
+class SandboxError(RuntimeError):
+    pass
+
+
+def redact_output(value: str) -> str:
+    for key, secret in os.environ.items():
+        if len(secret) >= 6 and any(
+            marker in key.upper() for marker in ("KEY", "TOKEN", "SECRET", "PASSWORD")
+        ):
+            value = value.replace(secret, "[redacted]")
+    value = re.sub(r"(?i)(bearer\s+)[^\s]+", r"\1[redacted]", value)
+    return "".join(
+        char if char in "\n\t" or char.isprintable() else "?" for char in value
+    )
+
+
+class DockerSandbox:
+    def __init__(self, timeout: float = 45):
+        self.timeout = timeout
+
+    def test(self, workspace: Path) -> TestResult:
+        mount = workspace.resolve().as_posix()
+        if any(char in mount for char in ',\n"\r'):
+            raise SandboxError("Unsupported Docker mount path")
+        name = "lie-" + uuid.uuid4().hex
+        command = [
+            "docker",
+            "--host",
+            "unix:///var/run/docker.sock",
+            "run",
+            "--name",
+            name,
+            "--rm",
+            "--pull=never",
+            "--network=none",
+            "--read-only",
+            "--user=65534:65534",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--cpus=1",
+            "--memory=384m",
+            "--memory-swap=384m",
+            "--pids-limit=64",
+            "--ulimit",
+            "fsize=1048576:1048576",
+            "--log-driver=none",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777",
+            "--mount",
+            f"type=bind,src={mount},dst=/workspace,readonly",
+            "--workdir",
+            "/workspace",
+            "--env",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "--env",
+            "HOME=/tmp",
+            "--entrypoint",
+            "python",
+            "python:3.12-slim",
+            "-m",
+            "unittest",
+            "discover",
+            "-v",
+        ]
+        try:
+            with tempfile.TemporaryFile() as output:
+                # Bound output written by the host Docker client too.
+                process = subprocess.Popen(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                )
+                assert process.stdout is not None
+                import selectors
+                import time
+
+                deadline = time.monotonic() + self.timeout
+                with process.stdout, selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    while time.monotonic() < deadline:
+                        if not selector.select(max(0, deadline - time.monotonic())):
+                            break
+                        data = os.read(process.stdout.fileno(), 8192)
+                        if not data:
+                            remaining = max(0.1, deadline - time.monotonic())
+                            code = process.wait(timeout=remaining)
+                            output.seek(0)
+                            log = redact_output(output.read().decode(errors="replace"))
+                            if code in (125, 126, 127) or code < 0:
+                                raise SandboxError(
+                                    f"Docker execution failed (exit {code}). Check the daemon and local image."
+                                )
+                            return TestResult(code, log)
+                        if output.tell() + len(data) > 64 * 1024:
+                            raise SandboxError("Docker command exceeded output limit")
+                        output.write(data)
+                    raise SandboxError("Docker command timed out")
+        except FileNotFoundError:
+            raise SandboxError("Docker CLI is unavailable") from None
+        except subprocess.TimeoutExpired:
+            raise SandboxError("Docker command timed out") from None
+        finally:
+            if "process" in locals() and process.poll() is None:
+                process.kill()
+                process.wait()
+                try:
+                    subprocess.run(
+                        command[:3] + ["rm", "-f", name],
+                        capture_output=True,
+                        timeout=8,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
