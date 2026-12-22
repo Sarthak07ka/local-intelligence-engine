@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Protocol
 
 from .debugger import diagnose, patch_identity, test_count, test_outcomes
+from .gateway import LocalGateway
 from .model import Model
 from .retrieval import search
 from .sandbox import TestResult, redact_output
@@ -134,6 +135,9 @@ class Runtime:
             "cancelled" if isinstance(error, RunCancelled) else "failed",
             error=redact_output(str(error))[:2000],
             error_type=type(error).__name__,
+            provider_attempts=(
+                self.model.last_attempts if isinstance(self.model, LocalGateway) else []
+            ),
         )
 
     @staticmethod
@@ -217,6 +221,11 @@ class Runtime:
                     patch=fingerprint,
                     plan=redact_output(proposal.plan),
                     hypothesis=redact_output(proposal.hypothesis),
+                    provider_attempts=(
+                        self.model.last_attempts
+                        if isinstance(self.model, LocalGateway)
+                        else []
+                    ),
                 )
                 result = self.sandbox.test(workspace)
                 self.check_cancelled(root)

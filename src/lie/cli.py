@@ -8,7 +8,8 @@ from dataclasses import asdict
 from pathlib import Path
 
 from . import memory_cli
-from .model import FixtureModel, OllamaModel
+from .gateway import LocalGateway
+from .model import FixtureModel
 from .retrieval import search
 from .runtime import Runtime
 from .sandbox import DockerSandbox, redact_output
@@ -29,7 +30,11 @@ def main() -> int:
             run.add_argument("goal")
         model = run.add_mutually_exclusive_group(required=True)
         model.add_argument("--fixture-model", action="store_true")
-        model.add_argument("--ollama-model")
+        model.add_argument(
+            "--ollama-model",
+            action="append",
+            help="Repeat to configure local fallbacks",
+        )
         run.add_argument("--attempts", type=int, choices=range(1, 6), default=5)
     for command in ("history", "diff", "approve", "cancel"):
         detail = commands.add_parser(command)
@@ -57,9 +62,13 @@ def main() -> int:
     if hasattr(args, "run_id") and not re.fullmatch("[0-9a-f]{32}", args.run_id):
         parser.error("Invalid run ID")
     if args.command in {"run", "debug", "resume"}:
-        model = FixtureModel() if args.fixture_model else OllamaModel(args.ollama_model)
-        runtime = Runtime(args.state, model, DockerSandbox())
         try:
+            model = (
+                FixtureModel()
+                if args.fixture_model
+                else LocalGateway(args.ollama_model)
+            )
+            runtime = Runtime(args.state, model, DockerSandbox())
             if args.command == "resume":
                 run_id, verified = runtime.resume(args.run_id)
             else:
