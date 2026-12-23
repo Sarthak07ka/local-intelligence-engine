@@ -264,3 +264,61 @@ def test_rejected_model_path_has_bounded_retry(tmp_path):
     assert "proposal_rejected" in [
         event["state"] for event in runtime.journal.history(run_id)
     ]
+
+
+def test_real_docker_recovers_after_process_is_killed(tmp_path):
+    import json
+    import subprocess
+    import sys
+    import time
+
+    if not shutil.which("docker") and not os.getenv("LIE_REQUIRE_DOCKER"):
+        pytest.skip("Docker CLI unavailable")
+
+    repository = tmp_path / "repository"
+    shutil.copytree(FIXTURE, repository)
+    tests = repository / "test_calculator.py"
+    tests.write_text(
+        tests.read_text()
+        .replace("import unittest", "import time\nimport unittest")
+        .replace(
+            "    def test_addition(self):",
+            "    def test_addition(self):\n        time.sleep(2)",
+        )
+    )
+    state = tmp_path / "state"
+    executable = [sys.executable, "-m", "lie", "--state", str(state)]
+    with subprocess.Popen(
+        executable + ["debug", str(repository), "Repair addition", "--fixture-model"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ) as worker:
+        try:
+            deadline = time.monotonic() + 12
+            run_id = None
+            while time.monotonic() < deadline and worker.poll() is None:
+                path = state / "runs.sqlite"
+                if path.is_file():
+                    rows = Journal(path).recent_runs()
+                    if rows and rows[0]["state"] == "baselining":
+                        run_id = rows[0]["id"]
+                        break
+                time.sleep(0.03)
+            assert run_id is not None
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+            worker.wait(timeout=3)
+    assert Journal(state / "runs.sqlite").history(run_id)[-1]["state"] == "baselining"
+
+    result = subprocess.run(
+        executable + ["resume", run_id, "--fixture-model"],
+        capture_output=True,
+        text=True,
+        timeout=25,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    observed, _ = json.JSONDecoder().raw_decode(result.stdout)
+    assert observed["run_id"] == run_id
+    assert observed["result"]["state"] == "awaiting_approval"
+    assert "return a - b" in (repository / "calculator.py").read_text()
