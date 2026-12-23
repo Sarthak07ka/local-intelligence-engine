@@ -41,7 +41,7 @@ def main() -> int:
         )
         model.add_argument("--remote-config", type=Path)
         run.add_argument("--attempts", type=int, choices=range(1, 6), default=5)
-    for command in ("history", "diff", "approve", "cancel"):
+    for command in ("history", "diff", "approve", "cancel", "pause"):
         detail = commands.add_parser(command)
         detail.add_argument("run_id")
     query = commands.add_parser("search")
@@ -156,12 +156,13 @@ def main() -> int:
     history = journal.history(args.run_id)
     if not history:
         parser.error("Unknown run ID")
-    if args.command == "cancel":
+    if args.command in {"cancel", "pause"}:
         try:
-            Runtime(args.state, FixtureModel(), DockerSandbox()).cancel(args.run_id)
+            runtime = Runtime(args.state, FixtureModel(), DockerSandbox())
+            runtime.request_control(args.run_id, args.command)
         except (OSError, ValueError) as error:
             parser.error(redact_output(str(error)))
-        print(f"Cancellation requested for {args.run_id}")
+        print(f"{args.command.capitalize()} requested for {args.run_id}")
     elif args.command == "history":
         print(redact_output(json.dumps(history, indent=2)))
     elif args.command in {"diff", "approve"}:

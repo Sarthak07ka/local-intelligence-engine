@@ -185,15 +185,18 @@ def create_app(
                 for event in history[cursor:]:
                     yield "data: " + json.dumps(event) + "\n\n"
                 cursor = len(history)
-                if history and history[-1]["state"] in TERMINAL:
-                    break
-                if run_id != active_id or (worker is not None and worker.done()):
+                working = (
+                    run_id == active_id and worker is not None and not worker.done()
+                )
+                if not working:
                     if run_id == active_id and worker_error:
                         yield (
                             "event: worker-error\ndata: "
                             + json.dumps(worker_error)
                             + "\n\n"
                         )
+                    else:
+                        yield "event: done\ndata: {}\n\n"
                     break
                 await asyncio.sleep(0.5)
 
@@ -212,6 +215,11 @@ def create_app(
         worker_error = None
         worker = asyncio.create_task(execute(runtime.resume, run_id))
         return {"id": run_id}
+
+    @app.post("/api/v1/runs/{run_id}/pause")
+    def pause(run_id: str):
+        Runtime(state, FixtureModel(), sandbox).pause(checked_id(run_id))
+        return {"requested": True}
 
     @app.post("/api/v1/runs/{run_id}/cancel")
     def cancel(run_id: str):

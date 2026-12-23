@@ -11,7 +11,7 @@ type Source = {id: string; title: string; url: string | null; provenance: string
 type View = 'Command Centre' | 'Code Intelligence' | 'Research Studio' | 'Memory'
 
 const api = '/api/v1'
-const terminal = new Set(['failed', 'cancelled', 'awaiting_approval', 'complete'])
+const terminal = new Set(['failed', 'cancelled', 'awaiting_approval', 'complete', 'paused'])
 const views: View[] = ['Command Centre', 'Code Intelligence', 'Research Studio', 'Memory']
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -43,6 +43,7 @@ function CommandCentre({report}: {report: (message: string) => void}) {
   const [runs, setRuns] = useState<Run[]>([])
   const [selected, setSelected] = useState('')
   const [events, setEvents] = useState<RunEvent[]>([])
+  const [streamVersion, setStreamVersion] = useState(0)
   const [patch, setPatch] = useState('')
   const [busy, setBusy] = useState(false)
   const [fixture, setFixture] = useState(true)
@@ -65,17 +66,19 @@ function CommandCentre({report}: {report: (message: string) => void}) {
       received.push(event)
       if (closed) return
       setEvents([...received])
-      if (terminal.has(event.state)) {
-        stream.close()
-        setBusy(false)
-        refresh().catch(error => report(error.message))
-        if (['awaiting_approval', 'complete'].includes(event.state)) {
-          request<{patch: string}>('/runs/' + selected + '/diff')
-            .then(result => { if (!closed) setPatch(result.patch) })
-            .catch(error => { if (!closed) report(error.message) })
-        }
-      }
     }
+    stream.addEventListener('done', () => {
+      stream.close()
+      if (closed) return
+      setBusy(false)
+      refresh().catch(error => report(error.message))
+      const last = received.at(-1)?.state
+      if (last && ['awaiting_approval', 'complete'].includes(last)) {
+        request<{patch: string}>('/runs/' + selected + '/diff')
+          .then(result => { if (!closed) setPatch(result.patch) })
+          .catch(error => { if (!closed) report(error.message) })
+      }
+    })
     stream.addEventListener('worker-error', message => {
       report(JSON.parse((message as MessageEvent).data))
       setBusy(false)
@@ -92,7 +95,7 @@ function CommandCentre({report}: {report: (message: string) => void}) {
       setBusy(false)
     }
     return () => { closed = true; stream.close() }
-  }, [selected, refresh, report])
+  }, [selected, streamVersion, refresh, report])
 
   function select(id: string) {
     if (selected === id) return
@@ -121,7 +124,7 @@ function CommandCentre({report}: {report: (message: string) => void}) {
     }
   }
 
-  async function control(action: 'resume' | 'cancel' | 'approve') {
+  async function control(action: 'resume' | 'pause' | 'cancel' | 'approve') {
     report('')
     try {
       const response = await request<{artifact?: string}>('/runs/' + selected + '/' + action, {
@@ -134,8 +137,7 @@ function CommandCentre({report}: {report: (message: string) => void}) {
         await refresh()
       } else if (action === 'resume') {
         setBusy(true)
-        setSelected('')
-        window.setTimeout(() => setSelected(selected), 0)
+        setStreamVersion(version => version + 1)
       } else {
         const detail = await request<RunDetail>('/runs/' + selected)
         setEvents(detail.events)
@@ -163,8 +165,8 @@ function CommandCentre({report}: {report: (message: string) => void}) {
       <Section title="Execution" aside={state && <Status state={state} />}>
         {!selected ? <p className="muted empty">Start a repair or select a run to inspect its evidence.</p> : <>
           <div className="subhead"><code>{selected}</code><div className="actions">
-            {active && <button onClick={() => control('cancel')}>Cancel</button>}
-            {!active && state && !terminal.has(state) && state !== 'received' && <button onClick={() => control('resume')}>Resume</button>}
+            {active && <><button onClick={() => control('pause')}>Pause</button><button onClick={() => control('cancel')}>Cancel</button></>}
+            {!busy && state && (state === 'paused' || (!terminal.has(state) && state !== 'received')) && <button onClick={() => control('resume')}>Resume</button>}
             {!active && state === 'awaiting_approval' && <button className="primary" onClick={() => control('approve')}>Approve export</button>}
           </div></div>
           <ol className="timeline">{events.map((event, index) => <li key={index}>

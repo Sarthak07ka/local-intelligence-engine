@@ -10,16 +10,25 @@ TRANSITIONS = {
     "received": {"baselining", "failed"},
     "baselining": {"diagnosing", "baseline_rejected", "failed"},
     "baseline_rejected": {"failed"},
-    "diagnosing": {"verifying", "failed"},
+    "diagnosing": {"verifying", "proposal_rejected", "failed"},
+    "proposal_rejected": {"diagnosing", "failed"},
     "verifying": {"tested", "awaiting_approval", "failed"},
     "tested": {"diagnosing", "awaiting_approval", "failed"},
     "awaiting_approval": {"complete"},
 }
 
 
-RECOVERABLE = {"baselining", "diagnosing", "verifying", "tested", "recovering"}
+RECOVERABLE = {
+    "baselining",
+    "diagnosing",
+    "verifying",
+    "tested",
+    "recovering",
+    "paused",
+    "proposal_rejected",
+}
 for state in RECOVERABLE:
-    TRANSITIONS.setdefault(state, set()).update({"recovering", "cancelled"})
+    TRANSITIONS.setdefault(state, set()).update({"recovering", "cancelled", "paused"})
 TRANSITIONS["recovering"].update({"baselining", "failed"})
 TRANSITIONS["received"].add("cancelled")
 

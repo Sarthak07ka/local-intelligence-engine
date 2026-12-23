@@ -218,3 +218,41 @@ class Boundaries(unittest.TestCase):
     result = DockerSandbox().test(work)
     assert result.returncode == 0, result.output
     assert "Ran 1 test" in result.output
+
+
+def test_pause_at_safe_boundary_and_resume(tmp_path):
+    class PausingRunner(RecordedRunner):
+        def test(self, workspace):
+            result = super().test(workspace)
+            runtime.pause(workspace.parent.name)
+            return result
+
+    runtime = Runtime(tmp_path, FixtureModel(), PausingRunner())
+    run_id, passed = runtime.run(FIXTURE, "Repair addition")
+    assert not passed
+    assert runtime.journal.history(run_id)[-1]["state"] == "paused"
+    assert Runtime(tmp_path, FixtureModel(), RecordedRunner()).resume(run_id) == (
+        run_id,
+        True,
+    )
+
+
+def test_rejected_model_path_has_bounded_retry(tmp_path):
+    from lie.model import Proposal
+
+    class IncorrectThenRepair:
+        def propose(self, goal, files, failure):
+            if "Previous proposal rejected" not in failure:
+                return Proposal(
+                    plan="Repair",
+                    hypothesis="Wrong path",
+                    edits={"/calculator.py": "return 0"},
+                )
+            return FixtureModel().propose(goal, files, failure)
+
+    runtime = Runtime(tmp_path, IncorrectThenRepair(), RecordedRunner())
+    run_id, passed = runtime.run(FIXTURE, "Repair addition", attempts=2)
+    assert passed
+    assert "proposal_rejected" in [
+        event["state"] for event in runtime.journal.history(run_id)
+    ]

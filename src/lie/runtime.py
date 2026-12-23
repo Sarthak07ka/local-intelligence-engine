@@ -22,6 +22,10 @@ class RunCancelled(RuntimeError):
     pass
 
 
+class RunPaused(RuntimeError):
+    pass
+
+
 @contextmanager
 def run_lock(root: Path):
     with (root / "worker.lock").open("a") as lock:
@@ -96,7 +100,11 @@ class Runtime:
                 raise ValueError("Baseline snapshot integrity check failed")
             if sum(event["state"] == "recovering" for event in history) >= 5:
                 raise ValueError("Recovery limit reached")
-            tested = [event for event in history if event["state"] == "tested"]
+            tested = [
+                event
+                for event in history
+                if event["state"] in {"tested", "proposal_rejected"}
+            ]
             next_attempt = 1 + max(
                 (event["data"]["attempt"] for event in tested), default=0
             )
@@ -104,6 +112,7 @@ class Runtime:
                 event["data"]["patch"] for event in tested if "patch" in event["data"]
             }
             initial = history[0]["data"]
+            (root / "pause.requested").unlink(missing_ok=True)
             self.journal.advance(run_id, "recovering", previous=history[-1]["state"])
             self.journal.advance(run_id, "baselining", **baselines[0])
             return self.repair(
@@ -117,29 +126,41 @@ class Runtime:
             )
 
     def cancel(self, run_id: str) -> None:
+        self.request_control(run_id, "cancel")
+
+    def pause(self, run_id: str) -> None:
+        self.request_control(run_id, "pause")
+
+    def request_control(self, run_id: str, action: str) -> None:
+        allowed = RECOVERABLE | ({"received"} if action == "cancel" else set())
+        if action == "pause":
+            allowed = allowed - {"paused"}
         history = self.journal.history(run_id)
-        if not history or history[-1]["state"] not in RECOVERABLE | {"received"}:
-            raise ValueError("Run is not cancellable")
+        if not history or history[-1]["state"] not in allowed:
+            raise ValueError(f"Run cannot accept a {action} request")
         root = self.state / run_id
-        (root / "cancel.requested").touch()
+        (root / f"{action}.requested").touch()
         try:
             with run_lock(root):
                 history = self.journal.history(run_id)
-                if history[-1]["state"] in RECOVERABLE | {"received"}:
-                    self.journal.advance(run_id, "cancelled")
+                if history[-1]["state"] in allowed:
+                    state = "cancelled" if action == "cancel" else "paused"
+                    self.journal.advance(run_id, state)
         except BlockingIOError:
-            # The active worker observes the durable request at its next safe boundary.
+            # The active worker observes the request at its next safe boundary.
             pass
 
     @staticmethod
-    def check_cancelled(root: Path) -> None:
+    def check_control(root: Path) -> None:
         if (root / "cancel.requested").exists():
             raise RunCancelled("Cancellation requested")
+        if (root / "pause.requested").exists():
+            raise RunPaused("Pause requested")
 
     def record_failure(self, run_id: str, error: Exception) -> None:
         self.journal.advance(
             run_id,
-            "cancelled" if isinstance(error, RunCancelled) else "failed",
+            {RunCancelled: "cancelled", RunPaused: "paused"}.get(type(error), "failed"),
             error=redact_output(str(error))[:2000],
             error_type=type(error).__name__,
             provider_attempts=(
@@ -183,9 +204,9 @@ class Runtime:
     ) -> tuple[str, bool]:
         journal = self.journal
         try:
-            self.check_cancelled(root)
+            self.check_control(root)
             result = self.sandbox.test(root / "baseline")
-            self.check_cancelled(root)
+            self.check_control(root)
             count = test_count(result.output)
             baseline_outcomes = test_outcomes(result.output)
             if result.returncode != 1 or not count or len(baseline_outcomes) != count:
@@ -198,8 +219,9 @@ class Runtime:
                 raise ValueError(
                     "Expected a failing unittest baseline with at least one test"
                 )
+            feedback = ""
             for attempt in range(first_attempt, attempts + 1):
-                self.check_cancelled(root)
+                self.check_control(root)
                 diagnosis = diagnose(result.output)
                 model_context = self.select_context(original, goal, diagnosis.locations)
                 journal.advance(
@@ -211,16 +233,29 @@ class Runtime:
                     **asdict(diagnosis),
                 )
                 proposal = self.model.propose(
-                    goal, model_context, redact_output(result.output)
+                    goal, model_context, redact_output(result.output + feedback)
                 )
-                self.check_cancelled(root)
+                self.check_control(root)
                 fingerprint = patch_identity(proposal.edits)
                 if fingerprint in seen:
                     raise ValueError("Repeated patch")
                 seen.add(fingerprint)
-                if not proposal.edits.keys() <= model_context.keys():
-                    raise ValueError("Proposal targets files outside the model context")
-                candidate = apply_proposal(original, proposal.edits)
+                try:
+                    if not proposal.edits.keys() <= model_context.keys():
+                        raise ValueError(
+                            "Proposal targets files outside the model context"
+                        )
+                    candidate = apply_proposal(original, proposal.edits)
+                except ValueError as error:
+                    feedback = "\nPrevious proposal rejected: " + str(error)
+                    journal.advance(
+                        run_id,
+                        "proposal_rejected",
+                        attempt=attempt,
+                        patch=fingerprint,
+                        error=str(error),
+                    )
+                    continue
                 workspace = root / f"attempt-{attempt}-{uuid.uuid4().hex}"
                 write_snapshot(workspace, candidate)
                 journal.advance(
@@ -237,7 +272,7 @@ class Runtime:
                     ),
                 )
                 result = self.sandbox.test(workspace)
-                self.check_cancelled(root)
+                self.check_control(root)
                 outcomes = test_outcomes(result.output)
                 required = {
                     name
