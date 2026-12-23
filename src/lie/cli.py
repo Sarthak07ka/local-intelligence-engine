@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import memory_cli, research_cli
 from .artifacts import approve, verified_patch
+from .doctor import inspect_environment
 from .duplicate import duplicate_repository
 from .gateway import LocalGateway
 from .model import FixtureModel
@@ -19,7 +20,7 @@ from .runtime import Runtime
 from .sandbox import DockerSandbox, redact_output
 from .store import Journal
 from .workflow import load_manifest, run_workflow
-from .workspace import read_source
+from .workspace import CODE_TYPES, read_source
 
 
 def main() -> int:
@@ -52,11 +53,13 @@ def main() -> int:
         "--persist", action="store_true", help="Keep a private incremental index"
     )
     query.add_argument("--limit", type=int, choices=range(1, 65), default=8)
+    commands.add_parser("doctor")
     duplicate = commands.add_parser("duplicate")
     duplicate.add_argument("repository", type=Path)
     duplicate.add_argument("destination", type=Path)
     duplicate.add_argument("--agent", required=True)
     duplicate.add_argument("--ref", default="HEAD")
+    duplicate.add_argument("--include-tracked-changes", action="store_true")
     mcp = commands.add_parser("mcp")
     mcp.add_argument("repository", type=Path)
     workflow = commands.add_parser("workflow")
@@ -69,10 +72,17 @@ def main() -> int:
     memory_cli.register(commands)
     research_cli.register(commands)
     args = parser.parse_args()
+    if args.command == "doctor":
+        print(json.dumps(inspect_environment(), indent=2))
+        return 0
     if args.command == "duplicate":
         try:
             duplicate_result = duplicate_repository(
-                args.repository, args.destination, args.agent, ref=args.ref
+                args.repository,
+                args.destination,
+                args.agent,
+                ref=args.ref,
+                include_tracked_changes=args.include_tracked_changes,
             )
         except (OSError, ValueError) as error:
             parser.error(redact_output(str(error)))
@@ -120,7 +130,7 @@ def main() -> int:
     if args.command == "search":
         try:
             repo = args.repository.resolve(strict=True)
-            files = read_source(repo)
+            files = read_source(repo, CODE_TYPES)
             if args.persist:
                 state = args.state.resolve()
                 if state.is_relative_to(repo):

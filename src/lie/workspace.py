@@ -8,11 +8,24 @@ from pathlib import Path
 MAX_FILE = 64 * 1024
 MAX_TOTAL = 512 * 1024
 EXCLUDED = {"venv", "node_modules", "build", "dist", "__pycache__", "secrets"}
-SOURCE_TYPES = {".py"}
+PYTHON_TYPES = frozenset({".py"})
+CODE_TYPES = PYTHON_TYPES | {
+    ".pyi",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+}
 PRIVATE_NAMES = {"credentials", "secret", "secrets", "passwords", "tokens"}
 
 
-def read_source(root: Path) -> dict[str, str]:
+def read_source(
+    root: Path, file_types: frozenset[str] = PYTHON_TYPES
+) -> dict[str, str]:
     files = {}
     total = 0
     for directory, folders, names, directory_fd in os.fwalk(
@@ -30,7 +43,7 @@ def read_source(root: Path) -> dict[str, str]:
             relative = path.relative_to(root).as_posix()
             if (
                 name.startswith(".")
-                or path.suffix not in SOURCE_TYPES
+                or path.suffix not in file_types
                 or path.stem.lower() in PRIVATE_NAMES
             ):
                 continue

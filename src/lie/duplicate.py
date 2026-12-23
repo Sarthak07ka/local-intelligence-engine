@@ -3,6 +3,7 @@
 import os
 import re
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,17 +16,78 @@ class Duplicate:
     branch: str
     base_commit: str
     source_has_local_changes: bool
+    tracked_changes_copied: bool
 
 
-def _git(directory: Path, *arguments: str) -> str:
+def git_environment() -> dict[str, str]:
     environment = {
         key: value for key, value in os.environ.items() if not key.startswith("GIT_")
     }
     environment["GIT_TERMINAL_PROMPT"] = "0"
+    environment["GIT_OPTIONAL_LOCKS"] = "0"
+    return environment
+
+
+def tracked_patch(source: Path) -> bytes:
+    with tempfile.TemporaryFile() as output:
+        try:
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(source),
+                    "diff",
+                    "--binary",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "HEAD",
+                    "--",
+                ],
+                env=git_environment(),
+                stdout=output,
+                stderr=subprocess.DEVNULL,
+                check=True,
+                timeout=30,
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            raise ValueError("Could not capture the tracked working changes") from None
+        if output.tell() > 8 * 1024 * 1024:
+            raise ValueError(
+                "Tracked working changes exceed the eight MiB transfer limit"
+            )
+        output.seek(0)
+        return output.read()
+
+
+def apply_tracked_patch(target: Path, patch: bytes) -> None:
+    try:
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-C",
+                str(target),
+                "apply",
+                "--whitespace=nowarn",
+            ],
+            env=git_environment(),
+            input=patch,
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        raise ValueError(
+            "Could not apply tracked working changes to the duplicate"
+        ) from None
+
+
+def _git(directory: Path, *arguments: str) -> str:
     try:
         result = subprocess.run(
             ["git", "-c", "core.hooksPath=/dev/null", "-C", str(directory), *arguments],
-            env=environment,
+            env=git_environment(),
             capture_output=True,
             text=True,
             timeout=90,
@@ -39,7 +101,12 @@ def _git(directory: Path, *arguments: str) -> str:
 
 
 def duplicate_repository(
-    repository: Path, destination: Path, agent: str, *, ref: str = "HEAD"
+    repository: Path,
+    destination: Path,
+    agent: str,
+    *,
+    ref: str = "HEAD",
+    include_tracked_changes: bool = False,
 ) -> Duplicate:
     if len(agent) > 48 or not AGENT_NAME.fullmatch(agent):
         raise ValueError(
@@ -61,6 +128,13 @@ def duplicate_repository(
     object_format = _git(source, "rev-parse", "--show-object-format")
     # Optional locks can refresh the source index during status.
     dirty = bool(_git(source, "--no-optional-locks", "status", "--porcelain"))
+    patch = b""
+    if include_tracked_changes:
+        if commit != _git(source, "rev-parse", "HEAD"):
+            raise ValueError(
+                "Tracked working changes require a base at the source HEAD"
+            )
+        patch = tracked_patch(source)
     try:
         target.mkdir(mode=0o700)
     except FileExistsError:
@@ -84,6 +158,8 @@ def duplicate_repository(
             commit,
         )
         _git(target, "switch", "--no-guess", "-C", branch, commit)
+        if patch:
+            apply_tracked_patch(target, patch)
     except ValueError as error:
         raise ValueError(f"{error}. Partial duplicate retained at {target}") from None
-    return Duplicate(str(target), branch, commit, dirty)
+    return Duplicate(str(target), branch, commit, dirty, bool(patch))

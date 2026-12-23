@@ -4,6 +4,6 @@ Read AGENTS.md, ARCHITECTURE.md and SECURITY.md first. The acceptance baseline i
 
 ## Next implementation checkpoint
 
-Finish repository intelligence before increasing model autonomy. Add Tree-sitter grammars for Python, JavaScript and TypeScript with a reproducible incremental-index fixture. Test line provenance, syntax error recovery, file deletion and secret exclusion before adding vector ranking. Preserve the SQLite-only deployment and compare lexical retrieval against hybrid results on labeled queries.
+Finish repository intelligence before increasing model autonomy. Extend Tree-sitter scope resolution into references and dependencies and add a multilingual retrieval fixture. Test line provenance, syntax error recovery, file deletion and secret exclusion before adding vector ranking. Preserve the SQLite-only deployment and compare lexical retrieval against hybrid results on labeled queries.
 
 After that, add an independent verifier role with a typed artifact that separates code review from test evidence. Extend the graph for a real multi-file feature with shared integration verification. Add hosted provider failure matrices, persistent account-level budget controls, search/PDF research workflows and cited experiment artifacts. The current browser runs against FastAPI. Tauri and distribution require a native toolchain, packaging, permissions and tests. A complete security audit and comparative benchmarks remain open.

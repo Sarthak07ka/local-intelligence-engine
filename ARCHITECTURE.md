@@ -10,7 +10,7 @@ The CLI and loopback FastAPI service compose typed adapters around a bounded Pyt
 | Journal | Append-only SQLite transitions and immutable baseline/attempt directories |
 | Verification | Failing baseline, passing candidate test identities, approved export of the recorded digest |
 | Control | File lock for one worker per run, durable cooperative pause/cancel requests, bounded resume |
-| Context | Python AST spans and SQLite FTS5 with lexical ranking and source line provenance |
+| Context | Python AST and Tree-sitter spans with SQLite FTS5 with lexical ranking and source line provenance |
 | Workflow | User-authored acyclic task graph, bounded workers, individual repair artifacts and dependency outcomes |
 | Knowledge | Explicit project partitioning for memory notes, source excerpts and claims |
 | Extensions | Read-only repository search exposed through stdio MCP |

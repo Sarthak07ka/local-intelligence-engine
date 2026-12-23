@@ -9,7 +9,7 @@ The private repository has a shared handoff, Conventional Commit history, featur
 | CLI and browser | Linux fixture and Playwright ran a Docker repair, inspection, approval, and export. Narrow-screen browser test covered memory and research navigation. |
 | Recovery and sandbox | Linux CI reopens interrupted fixture state, replays the baseline, and verifies a repair. Docker checks UID, mount, network interface and host credentials isolation. |
 | Workflow | Two isolated fixture jobs completed in dependency order. No conclusion about model collaboration follows from this example. |
-| Retrieval | Python AST spans and BM25 search with line provenance. Context window bounded in the repair loop. |
+| Retrieval | Python AST and JavaScript/TypeScript Tree-sitter spans, with incremental SQLite FTS5 and content-digest provenance. Context window bounded in the repair loop. |
 | Research | Retrieved official Python 3.12 unittest documentation live. Generated one cited claim from the stored text excerpt. |
 | Memory and MCP | Scoped local CRUD and export tests. A real stdio MCP client discovers and calls repository search. |
 | Provider fallback | Mocked local provider error falls back to a second explicitly listed local model. Hosted provider request formats and estimated-budget guards tested without paid calls. |

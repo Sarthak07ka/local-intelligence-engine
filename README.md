@@ -15,6 +15,8 @@ python -m pip install -e '.[server,mcp,dev]'
 docker pull python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
 ```
 
+Run `lie doctor` to inspect the local prerequisites and check for the pinned Docker image.
+
 ## Diagnose a failing fixture
 
 ```sh
@@ -56,7 +58,7 @@ lie duplicate . ../agent-copies/antigravity --agent antigravity --ref main
 lie duplicate . ../agent-copies/opencode --agent opencode --ref main
 ```
 
-Open each printed directory in its corresponding app. Each copy gets its own Git database and `agent/NAME` branch at the requested commit, without a configured remote. The duplicator copies committed history reachable from the base. It excludes uncommitted and untracked files and reports whether the original has local changes. To review an agent's result, run `git -C COPY_PATH diff BASE_COMMIT` using the reported base.
+Open each printed directory in its corresponding app. Each copy gets its own Git database and `agent/NAME` branch at the requested commit, without a configured remote. The duplicator copies committed history reachable from the base. It reports whether the original has local changes. Add `--include-tracked-changes` to copy staged and unstaged tracked edits when duplicating from the source HEAD. Untracked files are excluded. To review an agent's result, run `git -C COPY_PATH diff BASE_COMMIT` using the reported base.
 
 ## Research, memory and MCP
 

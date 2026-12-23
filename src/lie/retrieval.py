@@ -11,6 +11,8 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from .syntax import spans
+
 __all__ = [
     "CHUNK_OVERLAP_LINES",
     "MAX_CHUNKS",
@@ -42,7 +44,7 @@ _LINE_SPLIT_RE = re.compile(r"\r\n|\r|\n")
 _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _SYMBOL_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 
 _CREATE_CHUNKS_SQL = """
     CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5(
@@ -219,7 +221,14 @@ def _extract_file_chunks(path: str, content: str) -> list[Hit]:
         return []
 
     if not path.endswith(".py"):
-        return _window_chunk(path, lines, 1, len(lines), symbol=None)
+        chunks: list[Hit] = []
+        covered: set[int] = set()
+        for match in spans(path, content):
+            chunks.extend(
+                _window_chunk(path, lines, match.start, match.end, match.symbol)
+            )
+            covered.update(range(match.start, match.end + 1))
+        return chunks + _extract_uncovered_chunks(path, lines, covered)
 
     try:
         tree = ast.parse(content, filename=path)
@@ -406,11 +415,14 @@ class RepositoryIndex:
             db.execute("BEGIN IMMEDIATE")
             try:
                 version = db.execute("PRAGMA user_version").fetchone()[0]
-                if version not in (0, _SCHEMA_VERSION):
+                if version not in (0, 1, _SCHEMA_VERSION):
                     raise ValueError(f"Unsupported index schema version: {version}")
                 db.execute(_CREATE_FILES_SQL)
                 db.execute(_CREATE_CHUNKS_SQL)
-                if version == 0:
+                if version == 1:
+                    db.execute("DELETE FROM chunks")
+                    db.execute("DELETE FROM files")
+                if version != _SCHEMA_VERSION:
                     db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
                 db.execute("COMMIT")
             except BaseException:

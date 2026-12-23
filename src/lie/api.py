@@ -24,7 +24,7 @@ from .retrieval import search
 from .runtime import Runtime, TestRunner
 from .sandbox import DockerSandbox, redact_output
 from .store import Journal
-from .workspace import read_source
+from .workspace import CODE_TYPES, read_source
 
 TERMINAL = {"failed", "cancelled", "awaiting_approval", "complete"}
 
@@ -242,7 +242,7 @@ def create_app(
         repository: str = ".",
     ):
         return [
-            asdict(hit) for hit in search(read_source(repo_path(repository)), query)
+            asdict(hit) for hit in search(read_source(repo_path(repository), CODE_TYPES), query)
         ]
 
     @app.get("/api/v1/memory/{project}")

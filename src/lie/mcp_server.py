@@ -12,7 +12,7 @@ from pydantic import Field
 
 from .retrieval import search
 from .sandbox import redact_output
-from .workspace import read_source
+from .workspace import CODE_TYPES, read_source
 
 log = logging.getLogger("lie.mcp")
 
@@ -35,9 +35,9 @@ def create_server(repository: Path) -> FastMCP:
         query: Annotated[str, Field(min_length=1, max_length=1024)],
         limit: Annotated[int, Field(ge=1, le=16)] = 8,
     ) -> list[dict]:
-        """Search Python source from the repository authorized at server startup."""
+        """Search Python, JavaScript and TypeScript source from the repository authorized at server startup."""
         try:
-            hits = search(read_source(root), query, limit)
+            hits = search(read_source(root, CODE_TYPES), query, limit)
         except (OSError, ValueError) as error:
             log.warning("repository_search failed: %s", type(error).__name__)
             raise ValueError("Could not search the authorized repository") from None

@@ -268,9 +268,7 @@ def test_repository_index_reopen_preserves_results_and_provenance(tmp_path):
     db_path = tmp_path / "state" / "repo.sqlite3"
     files = {
         "calculator.py": (
-            "class Calculator:\n"
-            "    def add(self, a, b):\n"
-            "        return a + b\n"
+            "class Calculator:\n    def add(self, a, b):\n        return a + b\n"
         ),
         "notes.txt": "addition helper documentation\n",
     }
@@ -283,9 +281,7 @@ def test_repository_index_reopen_preserves_results_and_provenance(tmp_path):
     expected = search(files, "add")
     actual = reopened.query("add")
     assert len(actual) == len(expected)
-    assert [
-        (h.path, h.start, h.end, h.text, h.symbol) for h in actual
-    ] == [
+    assert [(h.path, h.start, h.end, h.text, h.symbol) for h in actual] == [
         (h.path, h.start, h.end, h.text, h.symbol) for h in expected
     ]
     assert all(isinstance(h, IndexedHit) for h in actual)
@@ -489,3 +485,11 @@ def test_repository_index_rejects_invalid_inputs_and_bad_schema_version(tmp_path
         db.execute("PRAGMA user_version = 99")
     with pytest.raises(ValueError, match="Unsupported index schema version"):
         RepositoryIndex(bad_db)
+
+
+def test_typescript_search_returns_qualified_tree_sitter_symbols():
+    code = (
+        "export class Calculator {\n  add(a: number, b: number) { return a + b }\n}\n"
+    )
+    hits = search({"calculator.ts": code}, "add")
+    assert any(hit.symbol == "Calculator.add" and hit.start == 2 for hit in hits)

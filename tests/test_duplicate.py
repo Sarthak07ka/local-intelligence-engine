@@ -56,3 +56,16 @@ def test_duplicate_rejects_nested_existing_or_invalid_destination(source):
     assert (existing / "unrelated").is_file()
     with pytest.raises(ValueError, match="Agent name"):
         duplicate_repository(source, source.parent / "invalid", "../invalid")
+
+
+def test_duplicate_can_include_tracked_work_with_explicit_option(source):
+    (source / "main.py").write_text("print('working')\n")
+    git(source, "add", "main.py")
+    (source / ".env").write_text("PRIVATE=local")
+    copy = source.parent / "working"
+    result = duplicate_repository(source, copy, "working", include_tracked_changes=True)
+    assert result.tracked_changes_copied
+    assert (copy / "main.py").read_text() == "print('working')\n"
+    assert not (copy / ".env").exists()
+    assert git(copy, "rev-parse", "HEAD") == result.base_commit
+    assert git(source, "status", "--porcelain").splitlines()[0] == "M  main.py"
