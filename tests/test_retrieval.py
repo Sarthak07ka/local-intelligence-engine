@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import ast
+import hashlib
+import sqlite3
 from dataclasses import FrozenInstanceError
 
 import pytest
 
+import lie.retrieval as retrieval
 from lie.retrieval import (
     MAX_CHUNK_LINES,
     MAX_FILE_BYTES,
     MAX_LIMIT,
     Hit,
+    IndexedHit,
+    RepositoryIndex,
     search,
 )
 
@@ -238,3 +244,248 @@ def test_large_class_indexes_header_and_methods_without_duplicating_body():
     method_hits = search({"svc.py": source}, "method_35")
     assert method_hits
     assert method_hits[0].symbol == "LargeService.method_35"
+
+
+def _sha256(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def test_indexed_hit_is_frozen_and_extends_hit():
+    hit = IndexedHit(
+        path="a.py",
+        start=1,
+        end=2,
+        text="x = 1",
+        symbol="foo",
+        version=_sha256("x = 1"),
+    )
+    assert isinstance(hit, Hit)
+    with pytest.raises(FrozenInstanceError):
+        hit.version = "other"  # type: ignore[misc]
+
+
+def test_repository_index_reopen_preserves_results_and_provenance(tmp_path):
+    db_path = tmp_path / "state" / "repo.sqlite3"
+    files = {
+        "calculator.py": (
+            "class Calculator:\n"
+            "    def add(self, a, b):\n"
+            "        return a + b\n"
+        ),
+        "notes.txt": "addition helper documentation\n",
+    }
+
+    index = RepositoryIndex(db_path)
+    counts = index.sync(files)
+    assert counts == {"changed": 2, "deleted": 0, "unchanged": 0}
+
+    reopened = RepositoryIndex(db_path)
+    expected = search(files, "add")
+    actual = reopened.query("add")
+    assert len(actual) == len(expected)
+    assert [
+        (h.path, h.start, h.end, h.text, h.symbol) for h in actual
+    ] == [
+        (h.path, h.start, h.end, h.text, h.symbol) for h in expected
+    ]
+    assert all(isinstance(h, IndexedHit) for h in actual)
+    for hit in actual:
+        assert hit.version == _sha256(files[hit.path])
+
+    assert reopened.sync(files) == {"changed": 0, "deleted": 0, "unchanged": 2}
+
+
+def test_repository_index_skips_ast_parse_for_unchanged_files(tmp_path, monkeypatch):
+    db_path = tmp_path / "repo.sqlite3"
+    files = {
+        "a.py": "def alpha():\n    return 1\n",
+        "b.py": "def beta():\n    return 2\n",
+    }
+
+    index = RepositoryIndex(db_path)
+    assert index.sync(files) == {"changed": 2, "deleted": 0, "unchanged": 0}
+
+    parsed: list[str] = []
+    real_parse = ast.parse
+
+    def tracking_parse(source, filename="<unknown>", *args, **kwargs):
+        parsed.append(filename)
+        return real_parse(source, filename=filename, *args, **kwargs)
+
+    monkeypatch.setattr(retrieval.ast, "parse", tracking_parse)
+
+    assert index.sync(files) == {"changed": 0, "deleted": 0, "unchanged": 2}
+    assert parsed == []
+
+    updated = {
+        "a.py": files["a.py"],
+        "b.py": "def beta_updated():\n    return 3\n",
+    }
+    assert index.sync(updated) == {"changed": 1, "deleted": 0, "unchanged": 1}
+    assert parsed == ["b.py"]
+
+    a_hits = index.query("alpha")
+    b_hits = index.query("beta_updated")
+    assert a_hits and a_hits[0].version == _sha256(updated["a.py"])
+    assert b_hits and b_hits[0].version == _sha256(updated["b.py"])
+
+
+def test_repository_index_handles_edits_and_deletions(tmp_path):
+    db_path = tmp_path / "repo.sqlite3"
+    index = RepositoryIndex(db_path)
+
+    initial = {
+        "a.py": "def run():\n    return 'old_token'\n",
+        "b.py": "def keep():\n    return 'shared_marker'\n",
+        "c.py": "def remove_me():\n    return 'gone_marker'\n",
+    }
+    assert index.sync(initial) == {"changed": 3, "deleted": 0, "unchanged": 0}
+
+    next_snapshot = {
+        "a.py": "def run():\n    return 'new_token'\n",
+        "b.py": initial["b.py"],
+    }
+    assert index.sync(next_snapshot) == {"changed": 1, "deleted": 1, "unchanged": 1}
+
+    assert index.query("old_token") == []
+    assert index.query("gone_marker") == []
+
+    new_hits = index.query("new_token")
+    assert len(new_hits) == 1
+    assert new_hits[0].path == "a.py"
+    assert new_hits[0].version == _sha256(next_snapshot["a.py"])
+
+    kept_hits = index.query("shared_marker")
+    assert len(kept_hits) == 1
+    assert kept_hits[0].path == "b.py"
+    assert kept_hits[0].version == _sha256(next_snapshot["b.py"])
+
+    assert index.sync({}) == {"changed": 0, "deleted": 2, "unchanged": 0}
+    assert index.query("new_token") == []
+    assert index.query("shared_marker") == []
+
+
+def test_repository_index_transaction_rolls_back_on_failure(tmp_path, monkeypatch):
+    db_path = tmp_path / "repo.sqlite3"
+    index = RepositoryIndex(db_path)
+    original = {
+        "a.py": "def stable():\n    return 'stable_marker'\n",
+        "old.py": "def old_item():\n    return 'old_marker'\n",
+    }
+    assert index.sync(original) == {"changed": 2, "deleted": 0, "unchanged": 0}
+
+    real_extract = retrieval._extract_file_chunks
+
+    def failing_extract(path: str, content: str):
+        if path == "b.py":
+            raise RuntimeError("parse failure")
+        return real_extract(path, content)
+
+    monkeypatch.setattr(retrieval, "_extract_file_chunks", failing_extract)
+
+    with pytest.raises(RuntimeError, match="parse failure"):
+        index.sync(
+            {
+                "a.py": "def stable():\n    return 'mutated_marker'\n",
+                "b.py": "def new_item():\n    return 'new_marker'\n",
+            }
+        )
+
+    reopened = RepositoryIndex(db_path)
+    stable_hits = reopened.query("stable_marker")
+    assert len(stable_hits) == 1
+    assert stable_hits[0].version == _sha256(original["a.py"])
+    assert len(reopened.query("old_marker")) == 1
+    assert reopened.query("mutated_marker") == []
+    assert reopened.query("new_marker") == []
+
+
+def test_repository_index_bounds_and_invalid_queries(tmp_path):
+    db_path = tmp_path / "repo.sqlite3"
+    index = RepositoryIndex(db_path)
+    oversized = "x = 'oversized_marker'\n" * (MAX_FILE_BYTES // 10)
+
+    assert index.sync(
+        {
+            "a.py": "def keep():\n    return 'alpha_marker'\n",
+            "huge.py": oversized,
+        }
+    ) == {"changed": 1, "deleted": 0, "unchanged": 0}
+    assert [h.path for h in index.query("alpha_marker")] == ["a.py"]
+    assert index.query("oversized_marker") == []
+
+    assert index.query("", limit=5) == []
+    assert index.query("!!!", limit=5) == []
+    assert index.query("alpha_marker", limit=0) == []
+    assert index.query("alpha_marker", limit=-2) == []
+
+    assert index.sync({"a.py": ""}) == {"changed": 0, "deleted": 1, "unchanged": 0}
+    assert index.query("alpha_marker") == []
+
+    many_files = {
+        f"f{i:03d}.py": "def shared():\n    return 1\n" for i in range(MAX_LIMIT + 10)
+    }
+    index.sync(many_files)
+    assert len(index.query("shared", limit=MAX_LIMIT + 20)) == MAX_LIMIT
+
+
+def test_repository_index_chunk_budget_truncation_and_recovery(tmp_path, monkeypatch):
+    monkeypatch.setattr(retrieval, "MAX_CHUNKS", 4)
+    db_path = tmp_path / "repo.sqlite3"
+    index = RepositoryIndex(db_path)
+
+    files = {
+        "a.py": (
+            "def a1():\n    return 1\n\n"
+            "def a2():\n    return 2\n\n"
+            "def a3():\n    return 3\n"
+        ),
+        "b.py": (
+            "def b1():\n    return 1\n\n"
+            "def b2():\n    return 2\n\n"
+            "def b3():\n    return 3\n"
+        ),
+    }
+    assert index.sync(files) == {"changed": 2, "deleted": 0, "unchanged": 0}
+    assert [h.symbol for h in index.query("b1")] == ["b1"]
+    assert index.query("b2") == []
+
+    parsed: list[str] = []
+    real_parse = ast.parse
+
+    def tracking_parse(source, filename="<unknown>", *args, **kwargs):
+        parsed.append(filename)
+        return real_parse(source, filename=filename, *args, **kwargs)
+
+    monkeypatch.setattr(retrieval.ast, "parse", tracking_parse)
+
+    assert index.sync(files) == {"changed": 0, "deleted": 0, "unchanged": 2}
+    assert parsed == []
+
+    shrunk = {"a.py": "def a1():\n    return 1\n", "b.py": files["b.py"]}
+    assert index.sync(shrunk) == {"changed": 2, "deleted": 0, "unchanged": 0}
+    assert [h.symbol for h in index.query("b2")] == ["b2"]
+    assert [h.symbol for h in index.query("b3")] == ["b3"]
+
+
+def test_repository_index_rejects_invalid_inputs_and_bad_schema_version(tmp_path):
+    db_path = tmp_path / "repo.sqlite3"
+    index = RepositoryIndex(db_path)
+    index.sync({"a.py": "def ok():\n    return 1\n"})
+
+    with pytest.raises(TypeError):
+        index.sync("not-a-mapping")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        index.sync({"a.py": 123})  # type: ignore[dict-item]
+    assert len(index.query("ok")) == 1
+
+    with pytest.raises(TypeError):
+        index.query(123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        index.query("ok", limit=True)  # type: ignore[arg-type]
+
+    bad_db = tmp_path / "bad.sqlite3"
+    with sqlite3.connect(bad_db) as db:
+        db.execute("PRAGMA user_version = 99")
+    with pytest.raises(ValueError, match="Unsupported index schema version"):
+        RepositoryIndex(bad_db)

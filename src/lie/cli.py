@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import hashlib
 import json
 import re
 from dataclasses import asdict
@@ -13,7 +14,7 @@ from .duplicate import duplicate_repository
 from .gateway import LocalGateway
 from .model import FixtureModel
 from .remote import RemoteConfig, RemoteModel
-from .retrieval import search
+from .retrieval import RepositoryIndex, search
 from .runtime import Runtime
 from .sandbox import DockerSandbox, redact_output
 from .store import Journal
@@ -47,6 +48,9 @@ def main() -> int:
     query = commands.add_parser("search")
     query.add_argument("repository", type=Path)
     query.add_argument("query")
+    query.add_argument(
+        "--persist", action="store_true", help="Keep a private incremental index"
+    )
     query.add_argument("--limit", type=int, choices=range(1, 65), default=8)
     duplicate = commands.add_parser("duplicate")
     duplicate.add_argument("repository", type=Path)
@@ -115,8 +119,21 @@ def main() -> int:
         return 0
     if args.command == "search":
         try:
-            files = read_source(args.repository.resolve(strict=True))
-            hits = search(files, args.query, args.limit)
+            repo = args.repository.resolve(strict=True)
+            files = read_source(repo)
+            if args.persist:
+                state = args.state.resolve()
+                if state.is_relative_to(repo):
+                    raise ValueError("State must be outside the source repository")
+                index_dir = state / "indexes"
+                state.mkdir(mode=0o700, parents=True, exist_ok=True)
+                index_dir.mkdir(mode=0o700, exist_ok=True)
+                identifier = hashlib.sha256(str(repo).encode()).hexdigest()
+                index = RepositoryIndex(index_dir / (identifier + ".sqlite"))
+                index.sync(files)
+                hits = index.query(args.query, args.limit)
+            else:
+                hits = search(files, args.query, args.limit)
         except (OSError, ValueError) as error:
             parser.error(redact_output(str(error)))
         print(redact_output(json.dumps([asdict(hit) for hit in hits], indent=2)))

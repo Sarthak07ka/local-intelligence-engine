@@ -33,7 +33,7 @@ lie pause RUN_ID
 lie resume RUN_ID --fixture-model
 lie cancel RUN_ID
 lie workflow fixtures fixtures/repair-workflow.json
-lie search fixtures/calculator 'add' --limit 5
+lie search fixtures/calculator 'add' --limit 5 --persist
 ```
 
 Pause and cancellation take effect at safe boundaries. Resume uses the sealed baseline after interruption or pause. Workflow manifests coordinate separately isolated repairs with explicit dependencies.

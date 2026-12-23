@@ -1,13 +1,15 @@
-"""Bounded, in-memory Python lexical and AST-symbol retrieval."""
+"""Bounded Python lexical and AST-symbol retrieval (in-memory and persistent)."""
 
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
 import sqlite3
-from collections.abc import Mapping
-from contextlib import closing
+from collections.abc import Iterator, Mapping
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 __all__ = [
     "CHUNK_OVERLAP_LINES",
@@ -20,6 +22,8 @@ __all__ = [
     "MAX_QUERY_TERMS",
     "MAX_TOTAL_BYTES",
     "Hit",
+    "IndexedHit",
+    "RepositoryIndex",
     "search",
 ]
 
@@ -38,6 +42,55 @@ _LINE_SPLIT_RE = re.compile(r"\r\n|\r|\n")
 _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _SYMBOL_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
+_SCHEMA_VERSION = 1
+
+_CREATE_CHUNKS_SQL = """
+    CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5(
+        path,
+        symbol,
+        body,
+        terms,
+        start UNINDEXED,
+        end UNINDEXED,
+        text UNINDEXED,
+        raw_symbol UNINDEXED,
+        version UNINDEXED,
+        tokenize = 'unicode61'
+    )
+"""
+
+_INSERT_CHUNK_SQL = """
+    INSERT INTO chunks(
+        path, symbol, body, terms, start, end, text, raw_symbol, version
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+_SELECT_CHUNKS_SQL = """
+    SELECT path, start, end, text, raw_symbol, version
+    FROM chunks
+    WHERE chunks MATCH ?
+    ORDER BY
+        bm25(chunks, 1.5, 5.0, 2.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0) ASC,
+        path ASC,
+        start ASC,
+        end ASC,
+        COALESCE(raw_symbol, '') ASC
+    LIMIT ?
+"""
+
+_DELETE_FILE_CHUNKS_SQL = "DELETE FROM chunks WHERE path = ?"
+
+_CREATE_FILES_SQL = """
+    CREATE TABLE IF NOT EXISTS files (
+        path TEXT PRIMARY KEY,
+        digest TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        chunk_count INTEGER NOT NULL,
+        truncated INTEGER NOT NULL DEFAULT 0
+    )
+"""
+
 
 @dataclass(frozen=True)
 class Hit:
@@ -48,6 +101,13 @@ class Hit:
     end: int
     text: str
     symbol: str | None
+
+
+@dataclass(frozen=True)
+class IndexedHit(Hit):
+    """A retrieved source span with its source file SHA-256 content digest."""
+
+    version: str
 
 
 def _split_lines(content: str) -> list[str]:
@@ -206,9 +266,69 @@ def _extract_file_chunks(path: str, content: str) -> list[Hit]:
     return chunks
 
 
+def _digest_bytes(encoded: bytes) -> str:
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _dedupe_chunks(file_chunks: list[Hit]) -> list[Hit]:
+    seen: set[tuple[str, int, int, str | None]] = set()
+    unique: list[Hit] = []
+    for hit in file_chunks:
+        key = (hit.path, hit.start, hit.end, hit.symbol)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(hit)
+    return unique
+
+
+def _prepare_query(query: str, limit: int) -> tuple[str, int] | None:
+    if not isinstance(query, str):
+        raise TypeError("query must be a string")
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise TypeError("limit must be an integer")
+
+    effective_limit = min(limit, MAX_LIMIT)
+    if effective_limit <= 0:
+        return None
+
+    terms = _query_terms(query)
+    if not terms:
+        return None
+
+    return _make_match_expr(terms), effective_limit
+
+
+def _insert_chunks(db: sqlite3.Connection, entries: list[tuple[Hit, str]]) -> None:
+    if not entries:
+        return
+    db.executemany(
+        _INSERT_CHUNK_SQL,
+        [
+            (
+                hit.path,
+                hit.symbol or "",
+                hit.text,
+                _split_terms(hit.path, hit.symbol or "", hit.text),
+                hit.start,
+                hit.end,
+                hit.text,
+                hit.symbol,
+                version,
+            )
+            for hit, version in entries
+        ],
+    )
+
+
+def _query_chunks(
+    db: sqlite3.Connection, match_expr: str, limit: int
+) -> list[tuple[str, int, int, str, str | None, str]]:
+    return db.execute(_SELECT_CHUNKS_SQL, (match_expr, limit)).fetchall()
+
+
 def _collect_chunks(files: Mapping[str, str]) -> list[Hit]:
     chunks: list[Hit] = []
-    seen: set[tuple[str, int, int, str | None]] = set()
     total_bytes = 0
     files_indexed = 0
 
@@ -224,18 +344,11 @@ def _collect_chunks(files: Mapping[str, str]) -> list[Hit]:
         if total_bytes + encoded_size > MAX_TOTAL_BYTES:
             continue
 
-        file_chunks = _extract_file_chunks(path, content)
+        remaining = MAX_CHUNKS - len(chunks)
+        file_chunks = _dedupe_chunks(_extract_file_chunks(path, content))
         total_bytes += encoded_size
         files_indexed += 1
-
-        for hit in file_chunks:
-            key = (hit.path, hit.start, hit.end, hit.symbol)
-            if key in seen:
-                continue
-            seen.add(key)
-            chunks.append(hit)
-            if len(chunks) >= MAX_CHUNKS:
-                break
+        chunks.extend(file_chunks[:remaining])
 
     return chunks
 
@@ -248,76 +361,177 @@ def search(files: dict[str, str], query: str, limit: int = 8) -> list[Hit]:
     """
     if not isinstance(files, Mapping):
         raise TypeError("files must be a mapping of paths to strings")
-    if not isinstance(query, str):
-        raise TypeError("query must be a string")
-    if isinstance(limit, bool) or not isinstance(limit, int):
-        raise TypeError("limit must be an integer")
-
-    effective_limit = min(limit, MAX_LIMIT)
-    if effective_limit <= 0 or not files:
-        return []
-
-    terms = _query_terms(query)
-    if not terms:
+    prepared = _prepare_query(query, limit)
+    if prepared is None or not files:
         return []
 
     chunks = _collect_chunks(files)
     if not chunks:
         return []
 
-    match_expr = _make_match_expr(terms)
+    match_expr, effective_limit = prepared
     with closing(sqlite3.connect(":memory:")) as db:
-        db.execute(
-            """
-            CREATE VIRTUAL TABLE chunks USING fts5(
-                path,
-                symbol,
-                body,
-                terms,
-                start UNINDEXED,
-                end UNINDEXED,
-                text UNINDEXED,
-                raw_symbol UNINDEXED,
-                tokenize = 'unicode61'
-            )
-            """
-        )
-        db.executemany(
-            """
-            INSERT INTO chunks(path, symbol, body, terms, start, end, text, raw_symbol)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    hit.path,
-                    hit.symbol or "",
-                    hit.text,
-                    _split_terms(hit.path, hit.symbol or "", hit.text),
-                    hit.start,
-                    hit.end,
-                    hit.text,
-                    hit.symbol,
-                )
-                for hit in chunks
-            ],
-        )
-        rows = db.execute(
-            """
-            SELECT path, start, end, text, raw_symbol
-            FROM chunks
-            WHERE chunks MATCH ?
-            ORDER BY
-                bm25(chunks, 1.5, 5.0, 2.0, 0.5, 0.0, 0.0, 0.0, 0.0) ASC,
-                path ASC,
-                start ASC,
-                end ASC,
-                COALESCE(raw_symbol, '') ASC
-            LIMIT ?
-            """,
-            (match_expr, effective_limit),
-        ).fetchall()
+        db.execute(_CREATE_CHUNKS_SQL)
+        _insert_chunks(db, [(hit, "") for hit in chunks])
+        rows = _query_chunks(db, match_expr, effective_limit)
 
     return [
         Hit(path=path, start=start, end=end, text=text, symbol=raw_symbol)
-        for path, start, end, text, raw_symbol in rows
+        for path, start, end, text, raw_symbol, _version in rows
     ]
+
+
+class RepositoryIndex:
+    """Bounded persistent single-repository SQLite FTS5 retrieval index.
+
+    Stores only explicitly supplied file contents with SHA-256 content digests
+    and skips AST re-parsing for unchanged files.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._ensure_schema()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        db = sqlite3.connect(self.path, isolation_level=None)
+        try:
+            yield db
+        finally:
+            db.close()
+
+    def _ensure_schema(self) -> None:
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version not in (0, _SCHEMA_VERSION):
+                    raise ValueError(f"Unsupported index schema version: {version}")
+                db.execute(_CREATE_FILES_SQL)
+                db.execute(_CREATE_CHUNKS_SQL)
+                if version == 0:
+                    db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+                db.execute("COMMIT")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+
+    def sync(self, files: Mapping[str, str]) -> dict[str, int]:
+        """Synchronize the index with ``files`` inside a single transaction.
+
+        Returns counts of ``changed``, ``deleted``, and ``unchanged`` files.
+        """
+        if not isinstance(files, Mapping):
+            raise TypeError("files must be a mapping of paths to strings")
+        for path, content in files.items():
+            if not isinstance(path, str) or not isinstance(content, str):
+                raise TypeError("files must map string paths to string contents")
+
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                existing_files: dict[str, tuple[str, int, int]] = {
+                    path: (digest, chunk_count, truncated)
+                    for path, digest, chunk_count, truncated in db.execute(
+                        "SELECT path, digest, chunk_count, truncated FROM files"
+                    ).fetchall()
+                }
+
+                seen_paths: set[str] = set()
+                total_bytes = 0
+                files_indexed = 0
+                chunk_total = 0
+                changed = 0
+                unchanged = 0
+
+                for path in sorted(files):
+                    if files_indexed >= MAX_FILES or chunk_total >= MAX_CHUNKS:
+                        break
+                    content = files[path]
+                    encoded = content.encode("utf-8")
+                    encoded_size = len(encoded)
+                    if encoded_size == 0 or encoded_size > MAX_FILE_BYTES:
+                        continue
+                    if total_bytes + encoded_size > MAX_TOTAL_BYTES:
+                        continue
+
+                    digest = _digest_bytes(encoded)
+                    remaining = MAX_CHUNKS - chunk_total
+                    existing = existing_files.get(path)
+                    seen_paths.add(path)
+                    total_bytes += encoded_size
+                    files_indexed += 1
+
+                    if existing is not None:
+                        old_digest, old_chunk_count, old_truncated = existing
+                        if old_digest == digest and (
+                            (not old_truncated and old_chunk_count <= remaining)
+                            or (old_truncated and old_chunk_count == remaining)
+                        ):
+                            chunk_total += old_chunk_count
+                            unchanged += 1
+                            continue
+
+                    file_chunks = _dedupe_chunks(_extract_file_chunks(path, content))
+                    kept = file_chunks[:remaining]
+                    truncated = int(len(file_chunks) > remaining)
+
+                    if existing is not None:
+                        db.execute(_DELETE_FILE_CHUNKS_SQL, (path,))
+                    _insert_chunks(db, [(hit, digest) for hit in kept])
+                    db.execute(
+                        """
+                        INSERT INTO files(path, digest, size, chunk_count, truncated)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(path) DO UPDATE SET
+                            digest = excluded.digest,
+                            size = excluded.size,
+                            chunk_count = excluded.chunk_count,
+                            truncated = excluded.truncated
+                        """,
+                        (path, digest, encoded_size, len(kept), truncated),
+                    )
+                    chunk_total += len(kept)
+                    changed += 1
+
+                deleted_paths = [
+                    path for path in existing_files if path not in seen_paths
+                ]
+                for path in deleted_paths:
+                    db.execute(_DELETE_FILE_CHUNKS_SQL, (path,))
+                    db.execute("DELETE FROM files WHERE path = ?", (path,))
+
+                db.execute("COMMIT")
+                return {
+                    "changed": changed,
+                    "deleted": len(deleted_paths),
+                    "unchanged": unchanged,
+                }
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+
+    def query(self, query: str, limit: int = 8) -> list[IndexedHit]:
+        """Retrieve ranked code spans matching ``query`` with source digests."""
+        prepared = _prepare_query(query, limit)
+        if prepared is None:
+            return []
+
+        match_expr, effective_limit = prepared
+        with self._connect() as db:
+            rows = _query_chunks(db, match_expr, effective_limit)
+
+        return [
+            IndexedHit(
+                path=path,
+                start=start,
+                end=end,
+                text=text,
+                symbol=raw_symbol,
+                version=version,
+            )
+            for path, start, end, text, raw_symbol, version in rows
+        ]
