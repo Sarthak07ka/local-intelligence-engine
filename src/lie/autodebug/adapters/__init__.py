@@ -1,11 +1,14 @@
 """Language adapters used by Auto Debug.
 
 Each supported language lives in its own small module with detection, install
-commands, test commands, error reading and test-file placement helpers.
+commands, test commands, error reading and test-file placement helpers. A
+generic project adapter covers other languages/build systems by trying their
+own build and test commands and labeling results untested when they cannot run.
 """
 
 from .base import Adapter, RunAnalysis
 from .cpp import CppAdapter
+from .generic import GenericAdapter
 from .go import GoAdapter
 from .java import JavaAdapter
 from .python import PythonAdapter
@@ -46,10 +49,13 @@ def adapter_by_name(name: str) -> Adapter | None:
         "c++": "cpp",
         "cpp": "cpp",
         "cxx": "cpp",
+        "generic": "generic",
     }
     target = aliases.get(wanted)
     if target is None:
         return None
+    if target == "generic":
+        return GenericAdapter()
     for adapter in build_adapters():
         if adapter.name == target:
             return adapter
@@ -59,6 +65,7 @@ def adapter_by_name(name: str) -> Adapter | None:
 __all__ = [
     "ADAPTERS",
     "Adapter",
+    "GenericAdapter",
     "RunAnalysis",
     "adapter_by_name",
     "build_adapters",

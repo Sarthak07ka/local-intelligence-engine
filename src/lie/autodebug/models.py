@@ -16,7 +16,7 @@ class Edit(BaseModel):
 
     path: str = Field(min_length=1, max_length=500)
     action: str = Field(min_length=1, max_length=32)
-    old: str = Field(min_length=1, max_length=200_000)
+    old: str = Field(default="", max_length=200_000)
     new: str = Field(max_length=200_000)
 
 
@@ -48,6 +48,20 @@ class FixProposal(BaseModel):
 
     plan: str = Field(min_length=1, max_length=4_000)
     edits: list[Edit] = Field(min_length=1, max_length=12)
+
+
+class BaselineTestFile(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    path: str = Field(min_length=1, max_length=500)
+    content: str = Field(min_length=1, max_length=100_000)
+
+
+class BaselineTestsProposal(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    plan: str = Field(min_length=1, max_length=4_000)
+    files: list[BaselineTestFile] = Field(min_length=1, max_length=12)
 
 
 def _validation_summary(error: ValidationError) -> str:

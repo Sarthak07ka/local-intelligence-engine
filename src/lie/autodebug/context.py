@@ -109,11 +109,27 @@ def snapshot_tree_digest(root: Path) -> str:
     digest = hashlib.sha256()
     for directory, folders, names in os.walk(root, followlinks=False):
         base = Path(directory)
-        folders[:] = sorted(
-            name
-            for name in folders
-            if name not in EXCLUDED_COPY_DIRS and not name.startswith(".")
-        )
+        kept_folders: list[str] = []
+        for name in sorted(folders):
+            if name in EXCLUDED_COPY_DIRS or name.startswith("."):
+                continue
+            candidate = base / name
+            relative = candidate.relative_to(root).as_posix()
+            try:
+                info = os.lstat(candidate)
+            except OSError:
+                digest.update(f"missing-dir:{relative}\n".encode())
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                try:
+                    target = os.readlink(candidate)
+                except OSError:
+                    target = "?"
+                digest.update(f"linkdir:{relative}:{target}\n".encode())
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                kept_folders.append(name)
+        folders[:] = kept_folders
         for name in sorted(names):
             candidate = base / name
             relative = candidate.relative_to(root).as_posix()

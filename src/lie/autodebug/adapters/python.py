@@ -9,11 +9,18 @@ from .base import Adapter, RunAnalysis, clip, count_files, read_text_bounded
 
 PY_SUFFIXES = (".py",)
 _TEST_BASENAME = re.compile(r"^(?:test_.*|.*_test|conftest)\.py$")
-_FAILED_LINE = re.compile(
-    r"^(FAILED|ERROR)\s+(?:\[[^\]]+\]\s+)?(\S+)(?:\s+-\s+.*)?$", re.MULTILINE
+_STATUS_LINE = re.compile(
+    r"^(FAILED|ERROR)\s+(?:\[[^\]]+\]\s+)?(\S+)(?:\s+-\s+(.*))?$", re.MULTILINE
 )
+_PASSED_LINE = re.compile(
+    r"^PASSED\s+(?:\[[^\]]+\]\s+)?(\S+)(?:\s+-\s+.*)?$", re.MULTILINE
+)
+_SKIPPED_LINE = re.compile(r"^SKIPPED\s+(?:\[[^\]]+\]\s+)?(.+)$", re.MULTILINE)
 _COLLECT_ERROR = re.compile(r"^ERROR collecting (\S+)", re.MULTILINE)
 _ASSERT_LINE = re.compile(r"^E\s+(?:assert\b|AssertionError\b)", re.MULTILINE)
+_ASSERTION_TAIL = re.compile(
+    r"(?:AssertionError|DID NOT RAISE|^assert\b|\bassert\s+\S)", re.IGNORECASE
+)
 _SYNTAX_MARKERS = (
     "SyntaxError",
     "IndentationError",
@@ -29,7 +36,7 @@ class PythonAdapter(Adapter):
     display_name = "Python"
     language = "python"
     source_suffixes = PY_SUFFIXES
-    default_image = "lie-apex-test:phase2-frozen"
+    default_image = "python:3.12-slim"
     framework = "pytest"
 
     def detect(self, root: Path) -> int:
@@ -49,6 +56,12 @@ class PythonAdapter(Adapter):
             if (root / marker).exists():
                 markers += 1
         return min(files, 12) + markers * 2
+
+    def build_system(self, root: Path) -> str:
+        for marker in ("pyproject.toml", "setup.py", "setup.cfg"):
+            if (root / marker).is_file():
+                return "python packaging + pytest"
+        return "pytest"
 
     def install_commands(self, root: Path) -> list[str]:
         requirements = root / "requirements.txt"
@@ -74,7 +87,9 @@ class PythonAdapter(Adapter):
         return []
 
     def test_commands(self, root: Path) -> list[str]:
-        return ["python -m pytest -q"]
+        # -rA prints one PASSED/FAILED/SKIPPED summary line per test, so the
+        # engine can verify that the new proof test itself passed after a fix.
+        return ["python -m pytest -q -rA"]
 
     def environment(self, root: Path) -> dict[str, str]:
         paths = ["."]
@@ -88,20 +103,44 @@ class PythonAdapter(Adapter):
     def read_errors(self, output: str, returncode: int) -> RunAnalysis:
         failed: list[str] = []
         errors: list[str] = []
-        for kind, name in _FAILED_LINE.findall(output):
+        assertion_failed: list[str] = []
+        for kind, name, tail in _STATUS_LINE.findall(output):
             target = failed if kind == "FAILED" else errors
             if name not in target:
                 target.append(name)
+            if kind == "FAILED" and tail and _ASSERTION_TAIL.search(tail.strip()):
+                if name not in assertion_failed:
+                    assertion_failed.append(name)
         for name in _COLLECT_ERROR.findall(output):
             if name not in errors:
                 errors.append(name)
+        passed_tests: list[str] = []
+        for name in _PASSED_LINE.findall(output):
+            if name not in passed_tests:
+                passed_tests.append(name)
+        skipped_tests: list[str] = []
+        for raw in _SKIPPED_LINE.findall(output):
+            content = raw.strip()
+            reference = content.split(" - ", 1)[0].strip()
+            if ":" in reference:
+                reference = reference.split(":", 1)[0].strip()
+            if reference and reference not in skipped_tests:
+                skipped_tests.append(reference)
         passed = re.search(r"(\d+) passed", output)
         failed_count = re.search(r"(\d+) failed", output)
         error_count = re.search(r"(\d+) error", output)
-        assertion = "AssertionError" in output or bool(_ASSERT_LINE.search(output))
+        skipped_count = re.search(r"(\d+) skipped", output)
+        assertion = bool(assertion_failed) or "AssertionError" in output or bool(
+            _ASSERT_LINE.search(output)
+        )
         syntax = any(marker in output for marker in _SYNTAX_MARKERS)
         lines = [line.strip() for line in output.splitlines() if line.strip()]
         summary = clip(lines[-1]) if lines else ""
+        skipped_total: int | None = None
+        if skipped_count:
+            skipped_total = int(skipped_count.group(1))
+        elif passed or failed_count or error_count:
+            skipped_total = 0
         return RunAnalysis(
             returncode=returncode,
             failed_tests=tuple(failed),
@@ -112,6 +151,10 @@ class PythonAdapter(Adapter):
             assertion_failure=assertion,
             syntax_or_import_error=syntax,
             summary=summary,
+            assertion_failed_tests=tuple(assertion_failed),
+            passed_tests=tuple(passed_tests),
+            skipped_tests=tuple(skipped_tests),
+            skipped_count=skipped_total,
         )
 
     def is_test_path(self, relative: str) -> bool:
@@ -126,7 +169,7 @@ class PythonAdapter(Adapter):
     def proof_test_hint(self, root: Path, relative: str) -> str:
         return (
             f"Write a complete NEW pytest test file at `{relative}`. It will be run with "
-            "`python -m pytest -q` from the repository root. Import the code under test "
+            "`python -m pytest -q -rA` from the repository root. Import the code under test "
             "with the repository's normal package imports (for example "
             "`from inventory.pricing import apply_discount`). Use plain `assert` statements "
             "or `pytest.raises`. The test must fail on the current buggy code because it "

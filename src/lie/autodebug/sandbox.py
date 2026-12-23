@@ -9,6 +9,7 @@ dependency installation. Images are never pulled (``--pull=never``).
 from __future__ import annotations
 
 import os
+import re
 import selectors
 import subprocess
 import tempfile
@@ -19,13 +20,13 @@ from pathlib import Path
 
 from ..sandbox import docker_host, redact_output
 from .adapters.base import Adapter
+from .project_config import ProjectConfigError, validate_image_name
 
 DEFAULT_TEST_TIMEOUT = 120.0
 DEFAULT_OUTPUT_LIMIT = 4 * 1024 * 1024
-DOCKER_PATH = (
-    "/opt/apex/node_modules/.bin:/usr/local/sbin:/usr/local/bin:"
-    "/usr/sbin:/usr/bin:/sbin:/bin"
-)
+DOCKER_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+MAX_ENV_VALUE_CHARS = 4000
 DAEMON_ERROR_MARKERS = (
     "Cannot connect to the Docker daemon",
     "Is the docker daemon running",
@@ -74,11 +75,12 @@ class AutoDebugSandbox:
         cpus: str = "2",
         pids_limit: int = 256,
     ) -> None:
-        if not image or any(char in image for char in ',\n"\r '):
-            raise ValueError("Unsupported Docker image name")
+        try:
+            self.image = validate_image_name(image)
+        except ProjectConfigError as error:
+            raise ValueError("Unsupported Docker image name") from error
         if timeout <= 0:
             raise ValueError("Sandbox timeout must be positive")
-        self.image = image
         self.timeout = float(timeout)
         self.output_limit = output_limit
         self.allow_install = allow_install
@@ -98,10 +100,38 @@ class AutoDebugSandbox:
         if not test_commands:
             raise SandboxError(f"{adapter.display_name} adapter produced no test command")
         install_commands = adapter.install_commands(root)
+        build_commands = adapter.build_commands(root)
         install_ran = bool(self.allow_install and install_commands)
-        commands = (install_commands if install_ran else []) + test_commands
+        commands = (
+            (install_commands if install_ran else [])
+            + build_commands
+            + test_commands
+        )
         environment = adapter.environment(root)
         return self._run(workspace, commands, environment, install_ran=install_ran)
+
+    @staticmethod
+    def _container_environment(environment: dict[str, str]) -> dict[str, str]:
+        base_env = {
+            "HOME": "/tmp",
+            "TMPDIR": "/tmp",
+            "PATH": DOCKER_PATH,
+            "CI": "1",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONUNBUFFERED": "1",
+            "TERM": "dumb",
+        }
+        for key, value in environment.items():
+            if not isinstance(key, str) or not _ENV_KEY_RE.fullmatch(key):
+                raise SandboxError(f"Unsupported environment variable name: {key!r}")
+            if not isinstance(value, str) or len(value) > MAX_ENV_VALUE_CHARS:
+                raise SandboxError(f"Unsupported environment value for {key}")
+            if any(char in value for char in ("\x00", "\n", "\r")):
+                raise SandboxError(f"Unsupported environment value for {key}")
+            base_env[key] = value
+        return base_env
 
     def _run(
         self,
@@ -128,20 +158,7 @@ class AutoDebugSandbox:
         ]
         script = "\n".join(script_lines)
         name = "lie-autodebug-" + uuid.uuid4().hex
-        base_env = {
-            "HOME": "/tmp",
-            "TMPDIR": "/tmp",
-            "PATH": DOCKER_PATH,
-            "CI": "1",
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C.UTF-8",
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTHONUNBUFFERED": "1",
-            "TERM": "dumb",
-        }
-        for key, value in environment.items():
-            if key not in {"PATH"}:
-                base_env[key] = value
+        base_env = self._container_environment(environment)
         network = "bridge" if install_ran else "none"
         host_environment = {
             key: value
@@ -253,11 +270,17 @@ class AutoDebugSandbox:
                         "The local image may be missing a required toolchain. "
                         + log.strip()[-1200:]
                     )
+                if code < 0:
+                    raise SandboxError(
+                        f"Docker execution failed (exit {code}). Check the daemon and local image. "
+                        + log.strip()[-1200:]
+                    )
+                timed_out = code == 124 or (code == 137 and elapsed >= self.timeout)
                 return SandboxResult(
                     returncode=code,
                     output=log,
                     elapsed_seconds=elapsed,
-                    timed_out=(code in (124, 137)),
+                    timed_out=timed_out,
                     commands=tuple(commands),
                     image=self.image,
                     install_ran=install_ran,

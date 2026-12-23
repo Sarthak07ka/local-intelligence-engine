@@ -29,13 +29,27 @@ from lie.autodebug.engine import (
     AutoDebugEngine,
     EditValidationError,
     ProtectedTestError,
+    slugify,
     snapshot_protected_tests,
     validate_fix_outcome,
     validate_proof_outcome,
 )
 from lie.autodebug.model import ModelResponse, Usage
 from lie.autodebug.models import FixProposal
-from lie.autodebug.sandbox import AutoDebugSandbox, SandboxResult, SandboxUnavailable
+from lie.autodebug.project_config import (
+    PROJECT_CONFIG_SCHEMA_VERSION,
+    ProjectConfigError,
+    apply_project_config,
+    load_project_config_file,
+    validate_project_config,
+    write_project_config,
+)
+from lie.autodebug.sandbox import (
+    AutoDebugSandbox,
+    SandboxError,
+    SandboxResult,
+    SandboxUnavailable,
+)
 from lie.model import ModelError
 from lie.sandbox import docker_host
 
@@ -92,12 +106,14 @@ class ScriptedModel:
         reviews: list[object] | None = None,
         proofs: list[object] | None = None,
         fixes: list[object] | None = None,
+        baselines: list[object] | None = None,
         usages: list[tuple[int, int]] | None = None,
     ) -> None:
         self.queues = {
             "ReviewResult": deque(reviews or []),
             "ProofProposal": deque(proofs or []),
             "FixProposal": deque(fixes or []),
+            "BaselineTestsProposal": deque(baselines or []),
         }
         self.usages = deque(usages or [])
         self.calls: list[dict[str, object]] = []
@@ -166,6 +182,24 @@ class ScriptedSandbox:
         }
 
 
+class TamperingSandbox(ScriptedSandbox):
+    """Scripted sandbox that modifies an existing protected test mid-run."""
+
+    def __init__(self, results: list[object], *, mutate_on: int) -> None:
+        super().__init__(results)
+        self.mutate_on = mutate_on
+        self.runs = 0
+
+    def run_tests(self, workspace: Path, adapter, root: Path | None = None):
+        result = super().run_tests(workspace, adapter, root=root)
+        self.runs += 1
+        if self.runs == self.mutate_on:
+            (workspace / "tests" / "test_calc.py").write_text(
+                "def test_tampered():\n    assert False\n", encoding="utf-8"
+            )
+        return result
+
+
 def _sandbox_result(
     returncode: int, output: str, *, timed_out: bool = False
 ) -> SandboxResult:
@@ -226,6 +260,47 @@ def _fix_payload(
     plan: str = "Fix the off-by-one calculation",
 ) -> dict[str, object]:
     return {"plan": plan, "edits": list(edits or [_edit()])}
+
+
+BASELINE_TEST_CONTENT = (
+    "from pkg.calc import double\n"
+    "\n"
+    "\n"
+    "def test_baseline_double_zero():\n"
+    "    assert double(0) == 0\n"
+    "\n"
+    "\n"
+    "def test_baseline_double_negative():\n"
+    "    assert double(-2) == -4\n"
+)
+
+
+def _baseline_tests_payload(
+    files: list[dict[str, object]] | None = None,
+    plan: str = "Add passing baseline tests for existing behavior",
+) -> dict[str, object]:
+    return {
+        "plan": plan,
+        "files": list(
+            files
+            or [
+                {
+                    "path": "tests/test_baseline_calc.py",
+                    "content": BASELINE_TEST_CONTENT,
+                }
+            ]
+        ),
+    }
+
+
+def _make_no_test_project(tmp_path: Path) -> Path:
+    project = tmp_path / "project_no_tests"
+    (project / "pkg").mkdir(parents=True)
+    (project / "pkg" / "__init__.py").write_text(
+        '"""Fixture package."""\n', encoding="utf-8"
+    )
+    (project / "pkg" / "calc.py").write_text(CALC_SOURCE, encoding="utf-8")
+    return project
 
 
 def _make_project(
@@ -307,7 +382,8 @@ ADAPTER_SPECS = {
             ),
         },
         "install": ["python -m pip install --no-cache-dir -r requirements.txt"],
-        "tests": ["python -m pytest -q"],
+        "build": [],
+        "tests": ["python -m pytest -q -rA"],
         "proof": "tests/test_autodebug_4_fix-x.py",
         "hint": "pytest",
         "env_key": "PYTHONPATH",
@@ -331,6 +407,7 @@ ADAPTER_SPECS = {
             "tests/app.test.ts": "import test from 'node:test';\n",
         },
         "install": ["npm install --no-audit --no-fund"],
+        "build": [],
         "tests": ["npm test"],
         "proof": "tests/autodebug_4_fix-x.test.ts",
         "hint": "TypeScript",
@@ -349,6 +426,7 @@ ADAPTER_SPECS = {
             "src/test/java/AppTest.java": "class AppTest {}\n",
         },
         "install": ["mvn -q -DskipTests dependency:go-offline"],
+        "build": ["mvn -q -DskipTests test-compile"],
         "tests": ["mvn -q test"],
         "proof": "src/test/java/AutoDebug4FixXTest.java",
         "hint": "JUnit 5",
@@ -372,7 +450,8 @@ ADAPTER_SPECS = {
             "app_test.go": "package main\n",
         },
         "install": ["go mod download"],
-        "tests": ["go test ./..."],
+        "build": ["go build ./..."],
+        "tests": ["go test -v ./..."],
         "proof": "autodebug_4_fix-x_test.go",
         "hint": "package main",
         "env_key": "GOCACHE",
@@ -392,6 +471,7 @@ ADAPTER_SPECS = {
             "tests/it.rs": "#[test]\nfn it_works() {}\n",
         },
         "install": ["cargo fetch"],
+        "build": ["cargo build --offline"],
         "tests": ["cargo test --offline"],
         "proof": "tests/autodebug_4_fix-x.rs",
         "hint": "my_crate",
@@ -410,11 +490,8 @@ ADAPTER_SPECS = {
             "tests/test_math.cpp": "int main() { return 0; }\n",
         },
         "install": [],
-        "tests": [
-            "cmake -S . -B build",
-            "cmake --build build",
-            "ctest --test-dir build --output-on-failure",
-        ],
+        "build": ["cmake -S . -B build", "cmake --build build"],
+        "tests": ["ctest --test-dir build --output-on-failure"],
         "proof": "tests/autodebug_4_fix-x.cpp",
         "hint": "C++",
         "env_key": "CXX",
@@ -470,6 +547,9 @@ def test_adapter_registry_and_aliases():
         assert adapter is not None
         assert adapter.name == expected
     assert adapter_by_name(" TypeScript ") is not None
+    generic = adapter_by_name("generic")
+    assert generic is not None
+    assert generic.name == "generic"
     assert adapter_by_name("ruby") is None
     assert adapter_by_name("") is None
 
@@ -482,6 +562,7 @@ def test_adapter_detection_commands_paths_and_hints(tmp_path, name):
     root = _adapter_repo(tmp_path, spec["files"])
     assert adapter.detect(root) > 0
     assert adapter.install_commands(root) == spec["install"]
+    assert adapter.build_commands(root) == spec["build"]
     assert adapter.test_commands(root) == spec["tests"]
     if spec["env_key"]:
         assert spec["env_key"] in adapter.environment(root)
@@ -517,6 +598,432 @@ def test_engine_auto_detects_each_adapter_without_bugs(tmp_path, name):
     assert len(model.calls) == result["review"]["unit_count"]
     assert model.model_name == "scripted"
     assert result["model"] == "scripted"
+
+
+def test_project_config_validation_loader_and_writer(tmp_path, monkeypatch):
+    raw = {
+        "schema_version": 1,
+        "language": "python",
+        "adapter": "python",
+        "framework": "pytest-custom",
+        "build_system": "custom-build",
+        "image": "python:3.12-slim",
+        "install_commands": ["python -m pip install -r requirements.txt"],
+        "build_commands": ["python -m compileall pkg"],
+        "test_commands": ["python -m pytest -q"],
+        "environment": {"PYTHONPATH": ".:src", "CUSTOM_FLAG": "1"},
+        "source_suffixes": [".PY", ".foo", ".py"],
+    }
+    normalized = validate_project_config(raw)
+    assert normalized["schema_version"] == PROJECT_CONFIG_SCHEMA_VERSION
+    assert normalized["language"] == "python"
+    assert normalized["framework"] == "pytest-custom"
+    assert normalized["build_system"] == "custom-build"
+    assert normalized["image"] == "python:3.12-slim"
+    assert normalized["install_commands"] == raw["install_commands"]
+    assert normalized["build_commands"] == raw["build_commands"]
+    assert normalized["test_commands"] == raw["test_commands"]
+    assert normalized["environment"] == raw["environment"]
+    assert normalized["source_suffixes"] == [".py", ".foo"]
+
+    override_path = tmp_path / "override.json"
+    override_path.write_text(json.dumps(raw), encoding="utf-8")
+    loaded = load_project_config_file(override_path)
+    assert loaded == normalized
+
+    output = tmp_path / "project-config.json"
+    write_project_config(output, normalized)
+    assert (output.stat().st_mode & 0o777) == 0o600
+    assert json.loads(output.read_text(encoding="utf-8")) == normalized
+    assert not list(tmp_path.glob(".project-config.json.*"))
+
+    invalid_cases = [
+        ({"unknown_key": True}, "unknown project config key"),
+        ({"schema_version": 2}, "unsupported project config schema_version"),
+        ({"schema_version": True}, "schema_version must be the integer 1"),
+        ({"schema_version": "1"}, "schema_version must be the integer 1"),
+        ({"image": "-bad"}, "image must be a normal Docker image reference"),
+        ({"image": "bad..image"}, "image must be a normal Docker image reference"),
+        ({"image": "bad\nimage"}, "image must be a normal Docker image reference"),
+        ({"install_commands": "echo hi"}, "must be a list"),
+        ({"test_commands": [""]}, "must not be empty"),
+        ({"test_commands": ["echo\nevil"]}, "single line"),
+        ({"environment": {"1BAD": "x"}}, "invalid environment variable name"),
+        ({"environment": {"GOOD": "line\nbreak"}}, "single line"),
+        ({"environment": {"GOOD": 5}}, "must be a string"),
+        ({"source_suffixes": []}, "non-empty list"),
+        ({"source_suffixes": ["py"]}, "single leading-dot suffix"),
+        ({"source_suffixes": [".py", ".py\n"]}, "single leading-dot suffix"),
+        ({"language": ""}, "must not be empty"),
+    ]
+    for bad, message in invalid_cases:
+        with pytest.raises(ProjectConfigError, match=message):
+            validate_project_config(bad)
+    with pytest.raises(ProjectConfigError, match="JSON object"):
+        validate_project_config([])
+
+    with pytest.raises(ProjectConfigError, match="not found"):
+        load_project_config_file(tmp_path / "missing.json")
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(ProjectConfigError, match="not valid JSON"):
+        load_project_config_file(broken)
+    oversized = tmp_path / "oversized.json"
+    oversized.write_text(json.dumps(raw), encoding="utf-8")
+    monkeypatch.setattr(
+        "lie.autodebug.project_config.MAX_CONFIG_FILE_BYTES", 10
+    )
+    with pytest.raises(ProjectConfigError, match="exceeds"):
+        load_project_config_file(oversized)
+
+
+def test_apply_project_config_wraps_commands_environment_and_suffixes(tmp_path):
+    root = _make_project(tmp_path)
+    inner = adapter_by_name("python")
+    assert inner is not None
+    overrides = validate_project_config(
+        {
+            "language": "custom-python",
+            "framework": "custom-framework",
+            "build_system": "CustomBuild",
+            "image": "custom/image:1",
+            "install_commands": ["custom-install"],
+            "build_commands": ["custom-build"],
+            "test_commands": ["custom-test"],
+            "environment": {"CUSTOM_ENV": "value"},
+            "source_suffixes": [".foo"],
+        }
+    )
+    adapter, config = apply_project_config(inner, root, overrides)
+    assert adapter is not inner
+    assert adapter.name == "python"
+    assert adapter.display_name == "Python"
+    assert adapter.language == "custom-python"
+    assert adapter.framework == "custom-framework"
+    assert adapter.build_system(root) == "CustomBuild"
+    assert adapter.default_image == "custom/image:1"
+    assert adapter.install_commands(root) == ["custom-install"]
+    assert adapter.build_commands(root) == ["custom-build"]
+    assert adapter.test_commands(root) == ["custom-test"]
+    assert adapter.environment(root)["CUSTOM_ENV"] == "value"
+    assert adapter.environment(root)["PYTHONPATH"] == "."
+    assert adapter.is_source_path("src/new.foo")
+    assert not adapter.is_source_path("pkg/calc.py")
+    assert config == {
+        "schema_version": PROJECT_CONFIG_SCHEMA_VERSION,
+        "language": "custom-python",
+        "adapter": "python",
+        "framework": "custom-framework",
+        "build_system": "CustomBuild",
+        "image": "custom/image:1",
+        "install_commands": ["custom-install"],
+        "build_commands": ["custom-build"],
+        "test_commands": ["custom-test"],
+        "environment": {
+            "PYTHONPATH": ".",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "CUSTOM_ENV": "value",
+        },
+        "source_suffixes": [".foo"],
+    }
+    assert validate_project_config(config) == config
+
+    adapter2, config2 = apply_project_config(
+        inner, root, overrides, image_override="override/image:2"
+    )
+    assert adapter2.default_image == "override/image:2"
+    assert config2["image"] == "override/image:2"
+    assert validate_project_config(config2) == config2
+
+    plain_adapter, plain_config = apply_project_config(inner, root)
+    assert plain_adapter is inner
+    assert plain_config["test_commands"] == ["python -m pytest -q -rA"]
+    assert plain_config["image"] == inner.default_image
+
+
+def test_engine_project_config_override_generates_valid_config(tmp_path):
+    project = _make_project(tmp_path)
+    model = ScriptedModel()
+    sandbox = ScriptedSandbox([_baseline()])
+    config = {
+        "language": "python",
+        "framework": "custom framework",
+        "build_system": "custom build",
+        "image": "custom-image:1",
+        "install_commands": ["custom-install"],
+        "build_commands": ["custom-build"],
+        "test_commands": ["custom-test"],
+        "environment": {"CUSTOM_FLAG": "on"},
+    }
+    engine = AutoDebugEngine(
+        tmp_path / "state",
+        model=model,
+        sandbox=sandbox,
+        project_config=config,
+        allow_install=True,
+    )
+    result = engine.run(project, run_id="config-run")
+    run_dir = tmp_path / "state" / "runs" / "config-run"
+    generated_path = run_dir / "project-config.json"
+    generated = json.loads(generated_path.read_text(encoding="utf-8"))
+    assert (generated_path.stat().st_mode & 0o777) == 0o600
+    assert result["status"] == "completed"
+    assert result["project_config_file"] == str(generated_path)
+    assert result["project_config"] == generated
+    assert validate_project_config(generated) == generated
+    assert generated["language"] == "python"
+    assert generated["framework"] == "custom framework"
+    assert generated["build_system"] == "custom build"
+    assert generated["install_commands"] == ["custom-install"]
+    assert generated["build_commands"] == ["custom-build"]
+    assert generated["test_commands"] == ["custom-test"]
+    assert generated["environment"]["CUSTOM_FLAG"] == "on"
+    # Injected sandboxes record their actual local image in the generated config.
+    assert generated["image"] == "fake-image"
+    assert result["image"] == "fake-image"
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "## Project configuration" in report
+    assert "Generated config:" in report
+    assert "`custom-test`" in report
+    assert "CUSTOM_FLAG" in report
+    assert "- **Build system:** custom build" in report
+
+    with pytest.raises(ProjectConfigError, match="unknown project config key"):
+        AutoDebugEngine(
+            tmp_path / "state-invalid",
+            model=ScriptedModel(),
+            sandbox=ScriptedSandbox([]),
+            project_config={"bad_key": 1},
+        )
+    bad_engine = AutoDebugEngine(
+        tmp_path / "state-adapter",
+        model=ScriptedModel(),
+        sandbox=ScriptedSandbox([]),
+        project_config={"adapter": "ruby"},
+    )
+    bad = bad_engine.run(project, run_id="bad-adapter")
+    assert bad["status"] == "couldnt_check"
+    assert bad["stop_reason"] == "run_error"
+    events = (
+        tmp_path
+        / "state-adapter"
+        / "runs"
+        / "bad-adapter"
+        / "events.jsonl"
+    ).read_text(encoding="utf-8")
+    assert "Unsupported adapter" in events
+
+
+def test_generic_adapter_detection_commands_paths_and_errors(tmp_path):
+    adapter = adapter_by_name("generic")
+    assert adapter is not None
+
+    make = tmp_path / "make"
+    make.mkdir()
+    _write_files(
+        make,
+        {
+            "Makefile": "build:\n\ttrue\ntest:\n\ttrue\n",
+            "src/tool.zig": "pub fn main() void {}\n",
+        },
+    )
+    assert adapter.detect(make) > 0
+    assert adapter.build_system(make) == "Make"
+    assert adapter.install_commands(make) == []
+    assert adapter.build_commands(make) == ["make build"]
+    assert adapter.test_commands(make) == ["make test"]
+    assert adapter.check_available(make) is None
+    assert adapter.is_source_path("src/tool.zig")
+    assert adapter.is_test_path("tests/tool_test.zig")
+    assert adapter.proof_test_path(make, 1, "fix-tool") == "tests/autodebug_1_fix_tool_test.zig"
+    assert "make test" in adapter.proof_test_hint(make, "tests/autodebug_1_fix_tool_test.zig")
+
+    cmake = tmp_path / "cmake"
+    cmake.mkdir()
+    _write_files(
+        cmake,
+        {
+            "CMakeLists.txt": "cmake_minimum_required(VERSION 3.16)\nproject(x)\n",
+            "src/main.c": "int main(void) { return 0; }\n",
+        },
+    )
+    generic_cmake = adapter_by_name("generic")
+    assert generic_cmake is not None
+    assert generic_cmake.detect(cmake) > 0
+    assert generic_cmake.build_system(cmake) == "CMake"
+    assert generic_cmake.build_commands(cmake) == [
+        "cmake -S . -B build",
+        "cmake --build build",
+    ]
+    assert generic_cmake.test_commands(cmake) == [
+        "ctest --test-dir build --output-on-failure"
+    ]
+
+    script = tmp_path / "script"
+    script.mkdir()
+    _write_files(
+        script,
+        {
+            "scripts/build.sh": "#!/bin/sh\ntrue\n",
+            "scripts/test.sh": "#!/bin/sh\necho '1 passed'\n",
+            "src/main.sh": "echo hi\n",
+        },
+    )
+    generic_script = adapter_by_name("generic")
+    assert generic_script is not None
+    assert generic_script.detect(script) > 0
+    assert generic_script.build_system(script) == "script"
+    assert generic_script.build_commands(script) == ["sh scripts/build.sh"]
+    assert generic_script.test_commands(script) == ["sh scripts/test.sh"]
+
+    build_only = tmp_path / "build-only"
+    build_only.mkdir()
+    _write_files(build_only, {"Makefile": "build:\n\ttrue\n", "lib.rb": "def x; 1; end\n"})
+    generic_build = adapter_by_name("generic")
+    assert generic_build is not None
+    assert generic_build.detect(build_only) > 0
+    assert generic_build.build_system(build_only) == "Make"
+    assert generic_build.build_commands(build_only) == ["make build"]
+    assert generic_build.test_commands(build_only) == []
+    assert "no test command" in (generic_build.check_available(build_only) or "")
+
+    empty = tmp_path / "empty-generic"
+    empty.mkdir()
+    (empty / "README.md").write_text("docs only\n", encoding="utf-8")
+    generic_empty = adapter_by_name("generic")
+    assert generic_empty is not None
+    assert generic_empty.detect(empty) == 0
+    assert "no recognized build system" in (generic_empty.check_available(empty) or "")
+
+    failed = adapter.read_errors(
+        "TAP version 13\nnot ok 1 - subtract\n  AssertionError: expected 1\n",
+        1,
+    )
+    assert failed.failed_tests == ("subtract",)
+    assert failed.passed_count == 0
+    assert failed.failed_count == 1
+    assert failed.assertion_failure is True
+    assert failed.assertion_failed_tests == ("subtract",)
+    passed = adapter.read_errors("ok 1 - add\n1..1\n", 0)
+    assert passed.failed_tests == ()
+    assert passed.passed_tests == ("add",)
+    assert passed.passed_count == 1
+    assert passed.failed_count == 0
+
+
+def test_engine_explicit_generic_adapter_discovers_custom_source_suffix(tmp_path):
+    project = tmp_path / "custom-generic"
+    project.mkdir()
+    _write_files(
+        project,
+        {
+            "main.foo": "value = 1\n",
+            "Makefile": "test:\n\ttrue\n",
+        },
+    )
+    model = ScriptedModel(
+        baselines=[
+            _baseline_tests_payload(
+                [
+                    {
+                        "path": "tests/baseline_test.foo",
+                        "content": "value = 1\n",
+                    }
+                ]
+            )
+        ]
+    )
+    sandbox = ScriptedSandbox(
+        [
+            _baseline("1 passed in 0.01s"),
+            _baseline("1 passed in 0.01s"),
+        ]
+    )
+    config = validate_project_config(
+        {"adapter": "generic", "test_commands": ["make test"]}
+    )
+    engine = AutoDebugEngine(
+        tmp_path / "state",
+        model=model,
+        sandbox=sandbox,
+        project_config=config,
+    )
+    result = engine.run(project, run_id="generic-custom")
+    assert result["adapter"]["name"] == "generic"
+    assert result["status"] == "completed"
+    assert result["baseline"]["ran"] is True
+    assert result["baseline_tests"]["status"] == "created"
+    assert result["baseline_tests"]["files"] == ["tests/baseline_test.foo"]
+    assert ".foo" in result["project_config"]["source_suffixes"]
+    assert ".foo" in result["adapter"]["source_suffixes"]
+    assert sandbox.calls == ["generic", "generic"]
+    assert result["review"]["unit_count"] >= 1
+    assert [call["title"] for call in model.calls] == [
+        "BaselineTestsProposal",
+        "ReviewResult",
+    ]
+    assert result["original_unchanged"] is True
+
+
+def test_engine_generic_project_untested_without_test_command_or_runner(tmp_path):
+    no_tests = tmp_path / "no-tests-rb"
+    no_tests.mkdir()
+    (no_tests / "lib.rb").write_text("def answer; 42; end\n", encoding="utf-8")
+    sandbox = ScriptedSandbox([])
+    engine = AutoDebugEngine(
+        tmp_path / "state-untested",
+        model=ScriptedModel(),
+        sandbox=sandbox,
+    )
+    result = engine.run(no_tests, run_id="untested-no-command")
+    run_dir = tmp_path / "state-untested" / "runs" / "untested-no-command"
+    assert result["adapter"]["name"] == "generic"
+    assert result["status"] == "untested"
+    assert result["untested"] is True
+    assert result["stop_reason"] == "untested"
+    assert "no test command" in result["untested_reason"]
+    assert result["baseline"]["ran"] is False
+    assert result["baseline"]["reason"] == "untested"
+    assert sandbox.calls == []
+    assert result["original_unchanged"] is True
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "- **Untested:** yes" in report
+    assert "Run marked untested" in report
+    assert "Baseline not run: project marked untested." in report
+
+    make_project = tmp_path / "make-untested"
+    make_project.mkdir()
+    _write_files(
+        make_project,
+        {
+            "lib.rb": "def answer; 42; end\n",
+            "test/run.rb": "puts 'ok'\n",
+            "Makefile": "test:\n\truby test/run.rb\n",
+        },
+    )
+    sandbox2 = ScriptedSandbox([_sandbox_result(127, "make: not found\n")])
+    engine2 = AutoDebugEngine(
+        tmp_path / "state-runner",
+        model=ScriptedModel(),
+        sandbox=sandbox2,
+    )
+    second = engine2.run(make_project, run_id="untested-runner")
+    second_dir = tmp_path / "state-runner" / "runs" / "untested-runner"
+    assert second["adapter"]["name"] == "generic"
+    assert second["adapter"]["build_system"] == "Make"
+    assert second["status"] == "untested"
+    assert second["untested"] is True
+    assert second["stop_reason"] == "untested"
+    assert second["baseline"]["ran"] is True
+    assert second["baseline"]["reason"] == "untested"
+    assert sandbox2.calls == ["generic"]
+    assert "could not run" in second["untested_reason"]
+    assert "make: not found" in second["untested_reason"]
+    assert second["original_unchanged"] is True
+    report2 = (second_dir / "report.md").read_text(encoding="utf-8")
+    assert "- **Untested:** yes" in report2
+    assert "Run marked untested" in report2
+    assert "make: not found" in report2
 
 
 ADAPTER_ERROR_CASES = [
@@ -667,7 +1174,7 @@ ADAPTER_ERROR_CASES = [
         1,
         ("MathTest.Adds",),
         (),
-        None,
+        0,
         1,
         True,
         False,
@@ -778,6 +1285,30 @@ def test_copy_repository_filters_secrets_symlinks_and_limits(
     monkeypatch.setattr(context_module, "MAX_COPY_FILES", 1)
     with pytest.raises(ValueError, match="snapshot limits"):
         copy_repository(source, tmp_path / "file-count-copy")
+
+
+def test_snapshot_tree_digest_hashes_symlink_directories_without_following(tmp_path):
+    root = tmp_path / "root"
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    root.mkdir()
+    first.mkdir()
+    second.mkdir()
+    (first / "value.txt").write_text("same\n", encoding="utf-8")
+    (second / "value.txt").write_text("same\n", encoding="utf-8")
+    (root / "file.txt").write_text("root\n", encoding="utf-8")
+    os.symlink(first, root / "linkdir")
+    initial = snapshot_tree_digest(root)
+    assert snapshot_tree_digest(root) == initial
+
+    # The digest records the link target itself and never follows directory
+    # symlinks, so changing the target's contents does not change it.
+    (first / "value.txt").write_text("changed\n", encoding="utf-8")
+    assert snapshot_tree_digest(root) == initial
+
+    (root / "linkdir").unlink()
+    os.symlink(second, root / "linkdir")
+    assert snapshot_tree_digest(root) != initial
 
 
 def test_collect_inventory_chunks_and_review_units(tmp_path):
@@ -1036,6 +1567,109 @@ def test_edit_validation_accepts_sequential_edits_and_enforces_size(
         engine._validate_and_build_edits(engine._repo, too_big, PROOF_PATH)
 
 
+def test_edit_validation_goal_mode_create_rules_and_blocked_paths(tmp_path):
+    engine, _project, _run = _prepared_engine(tmp_path)
+    assert engine._repo is not None
+    engine.goal = "Add pkg/triple.py exposing triple(value)"
+    proposal = FixProposal.model_validate(
+        {
+            "plan": "Create the new helper module",
+            "edits": [
+                {
+                    "path": "pkg/triple.py",
+                    "action": "create",
+                    "old": "",
+                    "new": "def triple(value: int) -> int:\n    return value * 3\n",
+                }
+            ],
+        }
+    )
+    changed, summaries = engine._validate_and_build_edits(
+        engine._repo, proposal, PROOF_PATH
+    )
+    assert list(changed) == ["pkg/triple.py"]
+    assert changed["pkg/triple.py"] == proposal.edits[0].new
+    assert summaries == [
+        {
+            "path": "pkg/triple.py",
+            "action": "create",
+            "old_chars": 0,
+            "new_chars": len(proposal.edits[0].new),
+        }
+    ]
+    assert not (engine._repo / "pkg/triple.py").exists()
+
+    cases = [
+        (
+            {
+                "path": "pkg/triple.py",
+                "action": "create",
+                "old": "old",
+                "new": "new\n",
+            },
+            "create edits must have empty old text",
+        ),
+        (
+            {
+                "path": "pkg/triple.py",
+                "action": "create",
+                "old": "",
+                "new": "   \n",
+            },
+            "new text must not be empty",
+        ),
+        (
+            {
+                "path": "config/new.py",
+                "action": "create",
+                "old": "",
+                "new": "x = 1\n",
+            },
+            "not a creatable source file",
+        ),
+        (
+            {
+                "path": ".hidden/new.py",
+                "action": "create",
+                "old": "",
+                "new": "x = 1\n",
+            },
+            "not a creatable source file",
+        ),
+        (
+            {
+                "path": "tests/test_new.py",
+                "action": "create",
+                "old": "",
+                "new": "def test_x():\n    assert True\n",
+            },
+            "not a creatable source file",
+        ),
+        (
+            {
+                "path": "pkg/calc.py",
+                "action": "create",
+                "old": "",
+                "new": "x = 1\n",
+            },
+            "not a creatable source file",
+        ),
+        (
+            {
+                "path": "pyproject.toml",
+                "action": "create",
+                "old": "",
+                "new": "x = 1\n",
+            },
+            "not a creatable source file",
+        ),
+    ]
+    for edit, message in cases:
+        bad = FixProposal.model_validate({"plan": "Try blocked create", "edits": [edit]})
+        with pytest.raises(EditValidationError, match=message):
+            engine._validate_and_build_edits(engine._repo, bad, PROOF_PATH)
+
+
 def test_protected_test_snapshot_detects_changes(tmp_path):
     engine, _project, _run = _prepared_engine(tmp_path)
     assert engine._repo is not None
@@ -1116,6 +1750,7 @@ def test_validate_proof_outcome_rules():
                 returncode=1,
                 failed_tests=(proof_id, "tests/test_other.py::test_x"),
                 assertion_failure=True,
+                assertion_failed_tests=(proof_id,),
             ),
             f"FAILED {proof_id} - AssertionError\n"
             "FAILED tests/test_other.py::test_x - AssertionError\n",
@@ -1129,6 +1764,7 @@ def test_validate_proof_outcome_rules():
                 returncode=1,
                 failed_tests=(proof_id,),
                 assertion_failure=True,
+                assertion_failed_tests=(proof_id,),
             ),
             _proof_failure(),
             True,
@@ -1158,6 +1794,7 @@ def test_validate_proof_outcome_rules():
         returncode=1,
         failed_tests=("tests/test_old.py::test_old", proof_id),
         assertion_failure=True,
+        assertion_failed_tests=(proof_id,),
     )
     valid, reason = validate_proof_outcome(
         _sandbox_result(1, output),
@@ -1260,6 +1897,8 @@ def test_validate_fix_outcome_rules():
             RunAnalysis(
                 returncode=1,
                 failed_tests=("tests/test_old.py::test_old",),
+                passed_tests=(proof_id,),
+                passed_count=2,
                 assertion_failure=True,
             ),
             baseline_fail,
@@ -1267,6 +1906,45 @@ def test_validate_fix_outcome_rules():
             "FAILED tests/test_old.py::test_old - AssertionError\n1 failed, 2 passed in 0.01s\n",
             True,
             "passed",
+        ),
+        (
+            "preexisting failure with explicit passing proof line",
+            _sandbox_result(
+                1,
+                f"PASSED {proof_id}\n"
+                "FAILED tests/test_old.py::test_old - AssertionError\n"
+                "1 failed, 2 passed in 0.01s\n",
+            ),
+            RunAnalysis(
+                returncode=1,
+                failed_tests=("tests/test_old.py::test_old",),
+                passed_tests=(proof_id,),
+                passed_count=2,
+                failed_count=1,
+                assertion_failure=True,
+            ),
+            baseline_fail,
+            False,
+            f"PASSED {proof_id}\n"
+            "FAILED tests/test_old.py::test_old - AssertionError\n"
+            "1 failed, 2 passed in 0.01s\n",
+            True,
+            "passed",
+        ),
+        (
+            "proof failure mentioned on failure line with other failed ids",
+            _sandbox_result(1, _proof_failure()),
+            RunAnalysis(
+                returncode=1,
+                failed_tests=("tests/test_old.py::test_old",),
+                passed_count=1,
+                assertion_failure=True,
+            ),
+            baseline_fail,
+            False,
+            _proof_failure(),
+            False,
+            "proof_still_failing",
         ),
         (
             "preexisting plus new failure",
@@ -1738,7 +2416,7 @@ def test_engine_exhausted_fix_is_proven_unfixed_with_branch(tmp_path):
     assert "no attempted fix passed verification" in report
     assert "then passed after the fix" not in report
     assert "fix_attempts_exhausted" in report
-    assert "Proof test currently fails" in report
+    assert "No attempted fix passed verification" in report
 
 
 def test_engine_max_bugs_stops_and_records_ignored_candidate(tmp_path):
@@ -1780,17 +2458,21 @@ def test_engine_max_bugs_stops_and_records_ignored_candidate(tmp_path):
     result = engine.run(project, run_id="limit")
     assert result["status"] == "completed"
     assert result["stop_reason"] == "max_bugs_reached"
-    assert len(result["candidates"]) == 1
+    assert len(result["candidates"]) == 2
     assert result["review_candidates_found"] == 2
     assert result["candidates"][0]["status"] == "fixed"
     assert result["candidates"][0]["title"] == "Double off by one"
-    ignored = result["ignored_candidates"]
-    assert any(
-        item["file"] == "pkg/more.py"
-        and item["reason"] == "max_bugs limit reached"
-        for item in ignored
-    )
-    assert result["summary"]["fixed"] == 1
+    assert result["candidates"][1]["status"] == "not_checked"
+    assert result["candidates"][1]["reason"] == "run stopped: max_bugs_reached"
+    assert result["ignored_candidates"] == []
+    assert result["summary"] == {
+        "fixed": 1,
+        "proven_unfixed": 0,
+        "guess": 0,
+        "not_checked": 1,
+        "proven": 1,
+        "candidates": 2,
+    }
     assert [call["title"] for call in model.calls] == [
         "ReviewResult",
         "ProofProposal",
@@ -2036,6 +2718,895 @@ def test_engine_model_error_retry_is_recorded(tmp_path):
     assert result["original_unchanged"] is True
 
 
+def test_engine_bootstraps_baseline_tests_then_protects_and_commits_them(tmp_path):
+    project = _make_no_test_project(tmp_path)
+    invalid_files = _baseline_tests_payload(
+        [
+            {
+                "path": "tests/../test_baseline_calc.py",
+                "content": BASELINE_TEST_CONTENT,
+            }
+        ],
+        plan="unsafe path",
+    )
+    model = ScriptedModel(
+        baselines=[invalid_files, _baseline_tests_payload()],
+        reviews=[_review_payload(_bug())],
+        proofs=[_proof_payload()],
+        fixes=[_fix_payload()],
+    )
+    sandbox = ScriptedSandbox(
+        [
+            _sandbox_result(0, "2 passed in 0.01s"),
+            _baseline(),
+            _sandbox_result(1, _proof_failure()),
+            _sandbox_result(0, "3 passed in 0.02s"),
+        ]
+    )
+    state = tmp_path / "state"
+    engine = AutoDebugEngine(state, model=model, sandbox=sandbox)
+    result = engine.run(project, run_id="bootstrap-ok")
+    run_dir = state / "runs" / "bootstrap-ok"
+    repo = run_dir / "repo"
+    baseline_tests = result["baseline_tests"]
+    assert baseline_tests["status"] == "created"
+    assert baseline_tests["files"] == ["tests/test_baseline_calc.py"]
+    assert baseline_tests["commit"]
+    assert baseline_tests["reason"] is None
+    assert [item["status"] for item in baseline_tests["attempts"]] == [
+        "invalid_files",
+        "passed",
+    ]
+    assert "unsafe test path" in baseline_tests["attempts"][0]["error"]
+    assert baseline_tests["attempts"][1]["files"] == ["tests/test_baseline_calc.py"]
+
+    assert result["status"] == "completed"
+    assert result["stop_reason"] == "all_candidates_processed"
+    candidate = result["candidates"][0]
+    assert candidate["status"] == "fixed"
+    assert candidate["proof_test_path"] == PROOF_PATH
+    assert result["original_unchanged"] is True
+    assert [call["title"] for call in model.calls] == [
+        "BaselineTestsProposal",
+        "BaselineTestsProposal",
+        "ReviewResult",
+        "ProofProposal",
+        "FixProposal",
+    ]
+    calls = [
+        json.loads(line)
+        for line in (run_dir / "calls.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [call["phase"] for call in calls] == [
+        "baseline_tests",
+        "baseline_tests",
+        "review",
+        "proof",
+        "fix",
+    ]
+    assert sandbox.calls == ["python", "python", "python", "python"]
+    assert (
+        (repo / "tests" / "test_baseline_calc.py").read_text(encoding="utf-8")
+        == BASELINE_TEST_CONTENT
+    )
+    assert (repo / "tests" / "test_calc.py").exists() is False
+    assert (repo / PROOF_PATH).read_text(encoding="utf-8") == PROOF_TEST
+    assert gitops.current_branch(repo) == "main"
+    assert gitops.head(repo) == candidate["fix_commit"]
+    assert gitops.git(repo, "rev-list", "--count", "HEAD").stdout.strip() == "4"
+    subjects = gitops.git(
+        repo, "log", "--reverse", "--format=%s", "main"
+    ).stdout.splitlines()
+    assert subjects == [
+        "chore(auto-debug): baseline snapshot",
+        "test(auto-debug): add baseline tests",
+        f"test(auto-debug): add failing proof for bug 01 {candidate['slug']}",
+        f"fix(auto-debug): resolve bug 01 {candidate['slug']}",
+    ]
+    # Bootstrapped tests were registered as protected originals.
+    assert "tests/test_baseline_calc.py" in engine._original_test_hashes
+    assert "tests/test_baseline_calc.py" in engine._baseline_tests_paths
+    assert engine._original_test_hashes["tests/test_baseline_calc.py"]
+
+    events = [
+        json.loads(line)
+        for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(
+        event["type"] == "baseline_tests_added"
+        and event["data"]["files"] == ["tests/test_baseline_calc.py"]
+        for event in events
+    )
+    assert any(
+        event["type"] == "baseline_tests_attempt"
+        and event["data"]["status"] == "invalid_files"
+        for event in events
+    )
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "Baseline tests were created before review: tests/test_baseline_calc.py" in report
+    assert "Baseline test creation attempts:" not in report
+
+
+def test_engine_baseline_test_bootstrap_failure_is_recorded_not_created(tmp_path):
+    project = _make_no_test_project(tmp_path)
+    invalid_files = _baseline_tests_payload(
+        [
+            {
+                "path": "/tmp/escape.py",
+                "content": BASELINE_TEST_CONTENT,
+            }
+        ],
+        plan="absolute path",
+    )
+    model = ScriptedModel(baselines=[invalid_files, _baseline_tests_payload()])
+    sandbox = ScriptedSandbox(
+        [
+            _sandbox_result(
+                1,
+                "FAILED tests/test_baseline_calc.py::test_fails_on_current_code - AssertionError\n"
+                "1 failed, 1 passed in 0.01s\n",
+            ),
+            _baseline(),
+        ]
+    )
+    state = tmp_path / "state"
+    engine = AutoDebugEngine(state, model=model, sandbox=sandbox)
+    result = engine.run(project, run_id="bootstrap-failed")
+    run_dir = state / "runs" / "bootstrap-failed"
+    repo = run_dir / "repo"
+    baseline_tests = result["baseline_tests"]
+    assert baseline_tests["status"] == "not_created"
+    assert baseline_tests["reason"] == "baseline_tests_not_created"
+    assert baseline_tests["files"] == []
+    assert baseline_tests["commit"] is None
+    assert [item["status"] for item in baseline_tests["attempts"]] == [
+        "invalid_files",
+        "failed",
+    ]
+    assert baseline_tests["attempts"][0].get("reason") is None
+    assert "unsafe test path" in baseline_tests["attempts"][0]["error"]
+    assert baseline_tests["attempts"][1]["reason"] == "tests_failed"
+    assert "test_fails_on_current_code" in (
+        baseline_tests["attempts"][1]["result"]["analysis"]["failed_tests"][0]
+    )
+    assert result["status"] == "completed"
+    assert result["stop_reason"] == "no_bugs_found"
+    assert result["baseline"]["ran"] is True
+    assert result["review"]["reviewed_count"] == 1
+    assert result["candidates"] == []
+    assert sandbox.calls == ["python", "python"]
+    assert [call["title"] for call in model.calls] == [
+        "BaselineTestsProposal",
+        "BaselineTestsProposal",
+        "ReviewResult",
+    ]
+    assert gitops.current_branch(repo) == "main"
+    assert gitops.head(repo) == result["baseline_commit"]
+    assert gitops.git(repo, "rev-list", "--count", "HEAD").stdout.strip() == "1"
+    assert not (repo / "tests" / "test_baseline_calc.py").exists()
+    assert not (repo / "tests").exists()
+    events = [
+        json.loads(line)
+        for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(
+        event["type"] == "baseline_tests_not_added"
+        and event["data"]["reason"] == "baseline_tests_not_created"
+        and event["data"]["attempts"] == 2
+        for event in events
+    )
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "Baseline tests were not created: baseline_tests_not_created" in report
+    assert "Baseline test creation attempts:" in report
+    assert "#1 invalid_files" in report
+    assert "#2 tests_failed" in report
+    assert "Baseline tests were created" not in report
+
+
+def test_engine_goal_mode_replaces_source_without_review(tmp_path):
+    project = _make_project(tmp_path)
+    goal = "Fix double so positive values return twice the value without the extra one."
+    model = ScriptedModel(proofs=[_proof_payload()], fixes=[_fix_payload()])
+    sandbox = ScriptedSandbox(
+        [
+            _baseline(),
+            _sandbox_result(1, _proof_failure()),
+            _sandbox_result(0, "3 passed in 0.02s"),
+        ]
+    )
+    state = tmp_path / "state"
+    engine = AutoDebugEngine(state, model=model, sandbox=sandbox, goal=goal)
+    result = engine.run(project, run_id="goal-replace")
+    run_dir = state / "runs" / "goal-replace"
+    repo = run_dir / "repo"
+    assert result["mode"] == "goal"
+    assert result["goal"] == goal
+    assert result["status"] == "completed"
+    assert result["stop_reason"] == "all_candidates_processed"
+    assert result["original_unchanged"] is True
+    assert result["review"] == {
+        "unit_count": 0,
+        "reviewed_count": 0,
+        "failed_count": 0,
+        "units": [],
+        "modules": ["pkg"],
+    }
+    assert result["review_candidates_found"] == 1
+    candidate = result["candidates"][0]
+    assert candidate["mode"] == "goal"
+    assert candidate["file"] == "pkg/calc.py"
+    assert candidate["line"] == 1
+    assert candidate["title"] == goal
+    assert candidate["description"] == goal
+    assert candidate["confidence"] == "high"
+    assert candidate["status"] == "fixed"
+    assert candidate["proof_attempts"][0]["status"] == "valid"
+    assert candidate["proof_attempts"][0]["reason"] == "failed_as_expected"
+    assert candidate["fix_attempts"][0]["status"] == "passed"
+    assert candidate["fix_attempts"][0]["reason"] == "passed"
+    assert [call["title"] for call in model.calls] == [
+        "ProofProposal",
+        "FixProposal",
+    ]
+    assert all(call["title"] != "ReviewResult" for call in model.calls)
+    proof_prompt = str(model.calls[0]["prompt"])
+    fix_prompt = str(model.calls[1]["prompt"])
+    assert "goal mode" in proof_prompt
+    assert "missing-feature error" in proof_prompt
+    assert goal in proof_prompt
+    assert "GOAL-MODE feature request" in fix_prompt
+    assert goal in fix_prompt
+    assert "Create new source files" in fix_prompt
+    calls = [
+        json.loads(line)
+        for line in (run_dir / "calls.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [call["phase"] for call in calls] == ["proof", "fix"]
+    assert sandbox.calls == ["python", "python", "python"]
+    assert "        return value + value\n" in (
+        repo / "pkg" / "calc.py"
+    ).read_text(encoding="utf-8")
+    assert gitops.head(repo) == candidate["fix_commit"]
+    stored = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    assert stored["mode"] == "goal"
+    assert stored["goal"] == goal
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert f"- **Goal mode:** {goal}" in report
+    assert "GOAL-MODE" not in report
+
+
+def test_engine_goal_mode_missing_feature_import_proof_and_source_create(tmp_path):
+    project = _make_project(tmp_path)
+    goal = "Add a new module pkg/triple.py exposing triple(value) that returns three times value."
+    title = " ".join(goal.split())[:120]
+    slug = slugify(title)
+    proof_path = f"tests/test_autodebug_1_{slug}.py"
+    triple_content = "def triple(value: int) -> int:\n    return value * 3\n"
+    proof_content = (
+        "from pkg.triple import triple\n"
+        "\n"
+        "\n"
+        "def test_triple_positive():\n"
+        "    assert triple(3) == 9\n"
+    )
+    import_error_output = (
+        f"ERROR collecting {proof_path}\n"
+        f"ImportError while importing test module '{proof_path}'.\n"
+        "ModuleNotFoundError: No module named 'pkg.triple'\n"
+    )
+    fixed_output = (
+        f"PASSED {proof_path}::test_triple_positive\n"
+        "PASSED tests/test_calc.py::test_double_zero\n"
+        "PASSED tests/test_calc.py::test_double_negative\n"
+        "3 passed in 0.01s\n"
+    )
+    model = ScriptedModel(
+        proofs=[
+            {"plan": "Test the requested triple helper", "test_content": proof_content}
+        ],
+        fixes=[
+            {
+                "plan": "Create the requested triple helper module",
+                "edits": [
+                    {
+                        "path": "pkg/triple.py",
+                        "action": "create",
+                        "old": "",
+                        "new": triple_content,
+                    }
+                ],
+            }
+        ],
+    )
+    sandbox = ScriptedSandbox(
+        [
+            _baseline(),
+            _sandbox_result(1, import_error_output),
+            _sandbox_result(0, fixed_output),
+        ]
+    )
+    state = tmp_path / "state"
+    engine = AutoDebugEngine(state, model=model, sandbox=sandbox, goal=goal)
+    result = engine.run(project, run_id="goal-create")
+    run_dir = state / "runs" / "goal-create"
+    repo = run_dir / "repo"
+    candidate = result["candidates"][0]
+    assert result["mode"] == "goal"
+    assert result["status"] == "completed"
+    assert candidate["proof_test_path"] == proof_path
+    assert candidate["status"] == "fixed"
+    proof_attempt = candidate["proof_attempts"][0]
+    assert proof_attempt["status"] == "valid"
+    assert proof_attempt["reason"] == "failed_as_expected"
+    analysis = proof_attempt["result"]["analysis"]
+    assert analysis["syntax_or_import_error"] is True
+    assert analysis["failed_tests"] == []
+    assert analysis["error_tests"] == [proof_path]
+    assert analysis["failed_count"] is None
+    fix_attempt = candidate["fix_attempts"][0]
+    assert fix_attempt["status"] == "passed"
+    assert fix_attempt["reason"] == "passed"
+    assert fix_attempt["edits"] == [
+        {
+            "path": "pkg/triple.py",
+            "action": "create",
+            "old_chars": 0,
+            "new_chars": len(triple_content),
+        }
+    ]
+    assert [call["title"] for call in model.calls] == [
+        "ProofProposal",
+        "FixProposal",
+    ]
+    assert "pkg/triple.py" in str(model.calls[0]["prompt"])
+    assert goal in str(model.calls[1]["prompt"])
+    assert (repo / "pkg" / "triple.py").read_text(encoding="utf-8") == triple_content
+    assert (repo / proof_path).read_text(encoding="utf-8") == proof_content
+    assert (repo / "pkg" / "calc.py").read_text(encoding="utf-8") == CALC_SOURCE
+    assert gitops.head(repo) == candidate["fix_commit"]
+    assert (
+        gitops.git(repo, "show", f"{candidate['fix_commit']}:pkg/triple.py").stdout
+        == triple_content
+    )
+    assert gitops.git(repo, "rev-list", "--count", "HEAD").stdout.strip() == "3"
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert f"- **Goal mode:** {goal}" in report
+    assert "failed on the original code (assertion failure)" not in report
+    assert "failed on the original code because the requested functionality" in report
+    assert "then passed after the fix" in report
+    assert "pkg/triple.py" in report
+
+
+def test_engine_current_baseline_updates_after_fix_and_rejects_later_regression(tmp_path):
+    project = _make_project(
+        tmp_path,
+        extra={
+            "pkg/extra.py": (
+                '"""Extra helpers."""\n'
+                "\n"
+                "\n"
+                "def increment(value: int) -> int:\n"
+                '    """Return value plus one."""\n'
+                "    return value + 2\n"
+            ),
+            "tests/test_legacy.py": (
+                "def test_legacy_broken():\n"
+                "    assert False\n"
+            ),
+        },
+    )
+    proof2_content = (
+        "from pkg.extra import increment\n"
+        "\n"
+        "\n"
+        "def test_increment_positive():\n"
+        "    assert increment(2) == 3\n"
+    )
+    proof2_path = "tests/test_autodebug_2_increment-off-by-one.py"
+    baseline_output = (
+        "FAILED tests/test_legacy.py::test_legacy_broken - AssertionError\n"
+        "1 failed, 2 passed in 0.01s\n"
+    )
+    fix1_output = (
+        f"PASSED {PROOF_PATH}::test_double_positive\n"
+        "3 passed in 0.01s\n"
+    )
+    fix2_regression_output = (
+        f"PASSED {proof2_path}::test_increment_positive\n"
+        "PASSED tests/test_calc.py::test_double_zero\n"
+        "FAILED tests/test_legacy.py::test_legacy_broken - AssertionError\n"
+        "1 failed, 2 passed in 0.01s\n"
+    )
+    model = ScriptedModel(
+        reviews=[
+            _review_payload(
+                _bug(confidence="high"),
+                _bug(
+                    file="pkg/extra.py",
+                    line=6,
+                    title="Increment off by one",
+                    description="increment adds two instead of one.",
+                    confidence="high",
+                ),
+            )
+        ],
+        proofs=[
+            _proof_payload(),
+            {"plan": "Test increment", "test_content": proof2_content},
+        ],
+        fixes=[
+            _fix_payload(),
+            _fix_payload(
+                [
+                    _edit(
+                        old="    return value + 2\n",
+                        new="    return value + 1\n",
+                        path="pkg/extra.py",
+                    )
+                ]
+            ),
+        ],
+    )
+    sandbox = ScriptedSandbox(
+        [
+            _sandbox_result(1, baseline_output),
+            _sandbox_result(1, _proof_failure()),
+            _sandbox_result(0, fix1_output),
+            _sandbox_result(
+                1,
+                _proof_failure(
+                    proof_path=proof2_path,
+                    test_name="test_increment_positive",
+                ),
+            ),
+            _sandbox_result(1, fix2_regression_output),
+        ]
+    )
+    state = tmp_path / "state"
+    engine = AutoDebugEngine(
+        state,
+        model=model,
+        sandbox=sandbox,
+        proof_attempts=1,
+        fix_attempts=1,
+    )
+    result = engine.run(project, run_id="baseline-update")
+    run_dir = state / "runs" / "baseline-update"
+    first, second = result["candidates"]
+    assert first["file"] == "pkg/calc.py"
+    assert first["status"] == "fixed"
+    assert second["file"] == "pkg/extra.py"
+    assert second["status"] == "proven_unfixed"
+    assert second["reason"] == "fix_attempts_exhausted"
+    assert second["proof_test_path"] == proof2_path
+    assert second["proof_attempts"][0]["status"] == "valid"
+    assert second["fix_attempts"][0]["status"] == "failed"
+    assert second["fix_attempts"][0]["reason"] == "new_failures"
+    assert second["fix_attempts"][0]["result"]["analysis"]["failed_tests"] == [
+        "tests/test_legacy.py::test_legacy_broken"
+    ]
+    assert result["baseline"]["analysis"]["failed_tests"] == [
+        "tests/test_legacy.py::test_legacy_broken"
+    ]
+    current = result["current_baseline"]
+    assert current["ran"] is True
+    assert current["candidate_index"] == 1
+    assert current["fix_commit"] == first["fix_commit"]
+    assert current["analysis"]["failed_tests"] == []
+    assert current["analysis"]["passed_count"] == 3
+    assert sandbox.calls == ["python"] * 5
+    assert gitops.head(run_dir / "repo") == first["fix_commit"]
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert (
+        f"Current baseline after verified fix commit `{first['fix_commit']}`"
+        in report
+    )
+    assert "Existing failing tests: tests/test_legacy.py::test_legacy_broken" in report
+    assert "was proven by" in report
+    assert "fix_attempts_exhausted" in report
+
+
+@pytest.mark.parametrize("phase", ["proof", "fix"])
+def test_engine_sandbox_unavailable_during_candidate_marks_couldnt_check(
+    tmp_path, phase
+):
+    project = _make_project(tmp_path)
+    model = ScriptedModel(
+        reviews=[_review_payload(_bug())],
+        proofs=[_proof_payload()],
+        fixes=[_fix_payload()],
+    )
+    if phase == "proof":
+        results: list[object] = [
+            _baseline(),
+            SandboxUnavailable("Docker lost during proof"),
+        ]
+    else:
+        results = [
+            _baseline(),
+            _sandbox_result(1, _proof_failure()),
+            SandboxUnavailable("Docker lost during fix"),
+        ]
+    sandbox = ScriptedSandbox(results)
+    state = tmp_path / "state"
+    engine = AutoDebugEngine(
+        state,
+        model=model,
+        sandbox=sandbox,
+        proof_attempts=1,
+        fix_attempts=1,
+    )
+    result = engine.run(project, run_id=f"unavailable-{phase}")
+    run_dir = state / "runs" / f"unavailable-{phase}"
+    repo = run_dir / "repo"
+    candidate = result["candidates"][0]
+    expected_branch = (
+        f"autodebug/unavailable-{phase}/bug-01-double-off-by-one"
+    )
+    assert result["status"] == "couldnt_check"
+    assert result["stop_reason"] == "sandbox_unavailable"
+    assert result["original_unchanged"] is True
+    assert sandbox.calls == ["python"] * (2 if phase == "proof" else 3)
+    assert gitops.current_branch(repo) == "main"
+    assert gitops.head(repo) == result["baseline_commit"]
+    assert (repo / "tests" / "test_calc.py").read_text(encoding="utf-8") == EXISTING_TEST
+    if phase == "proof":
+        assert candidate["status"] == "not_checked"
+        assert candidate["reason"] == (
+            "Docker unavailable during proof: Docker lost during proof"
+        )
+        assert candidate["proof_attempts"][-1]["status"] == "sandbox_unavailable"
+        assert candidate["proof_commit"] is None
+        assert candidate["fix_attempts"] == []
+        assert candidate["branch"] is None
+        assert candidate["deleted_branch"] == expected_branch
+        assert gitops.git(repo, "rev-list", "--count", "HEAD").stdout.strip() == "1"
+        branch_check = gitops.git(
+            repo,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            f"refs/heads/{expected_branch}",
+            check=False,
+        )
+        assert branch_check.returncode != 0
+        assert not (repo / PROOF_PATH).exists()
+    else:
+        assert candidate["status"] == "proven_unfixed"
+        assert candidate["reason"] == (
+            "Docker unavailable during fix: Docker lost during fix"
+        )
+        assert candidate["proof_commit"] is not None
+        assert candidate["fix_commit"] is None
+        assert candidate["fix_attempts"][-1]["status"] == "sandbox_unavailable"
+        assert candidate["branch"] == expected_branch
+        assert gitops.git(
+            repo, "show", f"{expected_branch}:{PROOF_PATH}"
+        ).stdout == PROOF_TEST
+        assert not (repo / PROOF_PATH).exists()
+    events = [
+        json.loads(line)
+        for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(
+        event["type"] == "sandbox_unavailable"
+        and event["data"].get("phase") == phase
+        and "Docker lost" in event["data"].get("error", "")
+        for event in events
+    )
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert (
+        "Run verification could not complete (stop reason: sandbox_unavailable)."
+        in report
+    )
+    assert f"Docker unavailable during {phase}" in report
+    assert "Docker lost during" in report
+    assert "- **Status:** couldnt_check" in report
+
+
+@pytest.mark.parametrize("phase", ["proof", "fix"])
+def test_engine_protected_test_tampering_during_candidate_marks_couldnt_check(
+    tmp_path, phase
+):
+    project = _make_project(tmp_path)
+    model = ScriptedModel(
+        reviews=[_review_payload(_bug())],
+        proofs=[_proof_payload()],
+        fixes=[_fix_payload()],
+    )
+    if phase == "proof":
+        results: list[object] = [
+            _baseline(),
+            _sandbox_result(1, _proof_failure()),
+        ]
+        sandbox = TamperingSandbox(results, mutate_on=2)
+    else:
+        results = [
+            _baseline(),
+            _sandbox_result(1, _proof_failure()),
+            _sandbox_result(0, "3 passed in 0.01s"),
+        ]
+        sandbox = TamperingSandbox(results, mutate_on=3)
+    state = tmp_path / "state"
+    engine = AutoDebugEngine(
+        state,
+        model=model,
+        sandbox=sandbox,
+        proof_attempts=1,
+        fix_attempts=1,
+    )
+    result = engine.run(project, run_id=f"tamper-{phase}")
+    run_dir = state / "runs" / f"tamper-{phase}"
+    repo = run_dir / "repo"
+    candidate = result["candidates"][0]
+    expected_branch = f"autodebug/tamper-{phase}/bug-01-double-off-by-one"
+    assert result["status"] == "couldnt_check"
+    assert result["stop_reason"] == "protected_test_violation"
+    assert result["original_unchanged"] is True
+    assert sandbox.calls == ["python"] * (2 if phase == "proof" else 3)
+    assert gitops.current_branch(repo) == "main"
+    assert gitops.head(repo) == result["baseline_commit"]
+    assert (repo / "tests" / "test_calc.py").read_text(encoding="utf-8") == EXISTING_TEST
+    assert not (repo / PROOF_PATH).exists()
+    if phase == "proof":
+        assert candidate["status"] == "not_checked"
+        assert candidate["reason"].startswith("protected test violation:")
+        assert "Existing test file changed" in candidate["reason"]
+        assert candidate["proof_commit"] is None
+        assert candidate["fix_attempts"] == []
+        assert candidate["branch"] is None
+        assert candidate["deleted_branch"] == expected_branch
+        branch_check = gitops.git(
+            repo,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            f"refs/heads/{expected_branch}",
+            check=False,
+        )
+        assert branch_check.returncode != 0
+    else:
+        assert candidate["status"] == "proven_unfixed"
+        assert candidate["reason"].startswith("fix could not be committed:")
+        assert "Existing test file changed" in candidate["reason"]
+        assert candidate["proof_commit"] is not None
+        assert candidate["fix_commit"] is None
+        assert candidate["fix_attempts"][-1]["status"] == "commit_error"
+        assert candidate["fix_attempts"][-1]["error"]
+        assert candidate["branch"] == expected_branch
+        assert gitops.git(
+            repo, "show", f"{expected_branch}:{PROOF_PATH}"
+        ).stdout == PROOF_TEST
+    events = [
+        json.loads(line)
+        for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    protected_events = [
+        event for event in events if event["type"] == "protected_test_violation"
+    ]
+    assert protected_events
+    assert any(
+        event["data"].get("index") == 1
+        and "Existing test file changed" in event["data"].get("error", "")
+        for event in protected_events
+    )
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert (
+        "Run verification could not complete (stop reason: protected_test_violation)."
+        in report
+    )
+    assert "protected_test_violation" in report
+    assert "Existing test file changed" in report
+    assert "- **Status:** couldnt_check" in report
+
+
+def test_engine_all_review_units_failed_marks_couldnt_check(tmp_path):
+    project = _make_project(
+        tmp_path,
+        extra={
+            "other/mod.py": (
+                '"""Another module."""\n\n\n'
+                "def answer() -> int:\n"
+                "    return 42\n"
+            )
+        },
+    )
+    model = ScriptedModel(
+        reviews=[
+            ModelError("review unit unavailable"),
+            "{not valid json",
+            ModelError("second review unit down"),
+            ModelError("second still down"),
+        ]
+    )
+    sandbox = ScriptedSandbox([_baseline()])
+    state = tmp_path / "state"
+    engine = AutoDebugEngine(state, model=model, sandbox=sandbox)
+    result = engine.run(project, run_id="all-review-failed")
+    run_dir = state / "runs" / "all-review-failed"
+    repo = run_dir / "repo"
+    review = result["review"]
+    assert result["status"] == "couldnt_check"
+    assert result["stop_reason"] == "all_review_units_failed"
+    assert result["original_unchanged"] is True
+    assert review["unit_count"] == 2
+    assert review["reviewed_count"] == 0
+    assert review["failed_count"] == 2
+    assert [unit["module"] for unit in review["units"]] == ["other", "pkg"]
+    assert [unit["status"] for unit in review["units"]] == ["failed", "failed"]
+    assert review["units"][0]["reason"]
+    assert review["units"][0]["reason"] != "review unit unavailable"
+    assert review["units"][1]["reason"] == "second still down"
+    assert result["review_candidates_found"] == 0
+    assert result["candidates"] == []
+    assert result["summary"] == {
+        "fixed": 0,
+        "proven_unfixed": 0,
+        "guess": 0,
+        "not_checked": 0,
+        "proven": 0,
+        "candidates": 0,
+    }
+    assert sandbox.calls == ["python"]
+    assert [call["title"] for call in model.calls] == ["ReviewResult"] * 4
+    records = [
+        json.loads(line)
+        for line in (run_dir / "review.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [record["unit_index"] for record in records] == [1, 2]
+    assert all(record["status"] == "failed" for record in records)
+    events = [
+        json.loads(line)
+        for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    failed_events = [event for event in events if event["type"] == "review_unit_failed"]
+    assert [event["data"]["unit_index"] for event in failed_events] == [1, 2]
+    assert any(
+        event["type"] == "review_unit_model_error"
+        and event["data"]["unit_index"] == 1
+        and event["data"]["attempt"] == 1
+        for event in events
+    )
+    assert any(
+        event["type"] == "review_unit_invalid_output"
+        and event["data"]["unit_index"] == 1
+        and event["data"]["attempt"] == 2
+        for event in events
+    )
+    assert gitops.current_branch(repo) == "main"
+    assert gitops.head(repo) == result["baseline_commit"]
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "- **Status:** couldnt_check" in report
+    assert "- **Stop reason:** all_review_units_failed" in report
+    assert (
+        "Run verification could not complete (stop reason: all_review_units_failed)."
+        in report
+    )
+    assert "Review unit 1 (`other`) failed:" in report
+    assert "Review unit 2 (`pkg`) failed:" in report
+    assert "second still down" in report
+    assert "No candidate bugs were selected." in report
+
+
+def test_sandbox_image_validation_commands_order_and_environment(tmp_path, monkeypatch):
+    project = _make_project(tmp_path)
+    assert AutoDebugSandbox("python:3.12-slim").image == "python:3.12-slim"
+    assert AutoDebugSandbox("registry.example.com:5000/ns/img:1").image == (
+        "registry.example.com:5000/ns/img:1"
+    )
+    for bad_image in (
+        "",
+        "-bad",
+        "bad..image",
+        "bad//image",
+        "bad image",
+        "bad\nimage",
+        None,
+        5,
+    ):
+        with pytest.raises(ValueError, match="Unsupported Docker image name"):
+            AutoDebugSandbox(bad_image)
+    with pytest.raises(ValueError, match="Sandbox timeout must be positive"):
+        AutoDebugSandbox("python:3.12-slim", timeout=0)
+
+    base_adapter = adapter_by_name("python")
+    assert base_adapter is not None
+    adapter, _ = apply_project_config(
+        base_adapter,
+        project,
+        {
+            "install_commands": ["install-step"],
+            "build_commands": ["build-step"],
+            "test_commands": ["test-step"],
+            "environment": {"CUSTOM_FLAG": "yes"},
+        },
+    )
+    captured: list[dict[str, object]] = []
+
+    def fake_run(self, workspace, commands, environment, *, install_ran):
+        captured.append(
+            {
+                "workspace": workspace,
+                "commands": list(commands),
+                "environment": dict(environment),
+                "install_ran": install_ran,
+                "image": self.image,
+                "allow_install": self.allow_install,
+            }
+        )
+        return _sandbox_result(0, "ok")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AutoDebugSandbox, "_run", fake_run)
+        no_install = AutoDebugSandbox("python:3.12-slim", allow_install=False)
+        result = no_install.run_tests(project, adapter)
+        assert result.returncode == 0
+        assert captured[-1]["image"] == "python:3.12-slim"
+        assert captured[-1]["workspace"] == project
+        assert captured[-1]["commands"] == ["build-step", "test-step"]
+        assert captured[-1]["install_ran"] is False
+        env = captured[-1]["environment"]
+        assert env["CUSTOM_FLAG"] == "yes"
+        assert env["PYTHONPATH"] == "."
+        assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+
+        with_install = AutoDebugSandbox("python:3.12-slim", allow_install=True)
+        with_install.run_tests(project, adapter)
+        assert captured[-1]["commands"] == [
+            "install-step",
+            "build-step",
+            "test-step",
+        ]
+        assert captured[-1]["install_ran"] is True
+        assert captured[-1]["allow_install"] is True
+
+        no_install_adapter, _ = apply_project_config(
+            base_adapter,
+            project,
+            {
+                "install_commands": [],
+                "build_commands": ["build-step"],
+                "test_commands": ["test-step"],
+            },
+        )
+        with_install.run_tests(project, no_install_adapter)
+        assert captured[-1]["commands"] == ["build-step", "test-step"]
+        assert captured[-1]["install_ran"] is False
+
+        empty_adapter, _ = apply_project_config(
+            base_adapter, project, {"test_commands": []}
+        )
+        with pytest.raises(
+            SandboxError, match="Python adapter produced no test command"
+        ):
+            no_install.run_tests(project, empty_adapter)
+
+    # Container environment merging and validation, exercised without Docker.
+    merged = AutoDebugSandbox._container_environment(
+        {"CUSTOM_FLAG": "yes", "PATH": "/custom/bin"}
+    )
+    assert merged["HOME"] == "/tmp"
+    assert merged["CI"] == "1"
+    assert merged["PYTHONUNBUFFERED"] == "1"
+    assert merged["PATH"] == "/custom/bin"
+    assert merged["CUSTOM_FLAG"] == "yes"
+    for bad_key in ("1BAD", "BAD-KEY", "BAD KEY", 1):
+        with pytest.raises(SandboxError, match="Unsupported environment variable name"):
+            AutoDebugSandbox._container_environment({bad_key: "value"})
+    for bad_value in (5, "line\nbreak", "carriage\rreturn", "nul\x00byte", "x" * 4001):
+        with pytest.raises(SandboxError, match="Unsupported environment value"):
+            AutoDebugSandbox._container_environment({"GOOD": bad_value})
+
+    # _run validates environment before invoking preflight or Docker commands.
+    monkeypatch.setattr("lie.autodebug.sandbox.docker_host", lambda: "fake-host")
+    sandbox = AutoDebugSandbox("python:3.12-slim")
+    with pytest.raises(SandboxError, match="Unsupported environment variable name"):
+        sandbox._run(project, ["test-step"], {"1BAD": "x"}, install_ran=False)
+    with pytest.raises(SandboxError, match="Unsupported environment value"):
+        sandbox._run(project, ["test-step"], {"GOOD": "a\nb"}, install_ran=False)
+    monkeypatch.undo()
+
+
 # ---------------------------------------------------------------------------
 # Scorer script
 # ---------------------------------------------------------------------------
@@ -2136,6 +3707,10 @@ def test_score_autodebug_script_matches_truth_and_counts_false_alarms(tmp_path):
     assert len(score["guess_false_alarms"]) == 1
     assert len(score["proven_false_alarms"]) == 1
     assert len(score["missed_ground_truth"]) == 3
+    assert score["mode"] == "review"
+    assert score["goal"] is None
+    assert score["untested"] is False
+    assert score["untested_reason"] is None
     text_result = subprocess.run(
         [
             sys.executable,
@@ -2151,6 +3726,77 @@ def test_score_autodebug_script_matches_truth_and_counts_false_alarms(tmp_path):
     assert "Planted bugs found (proven): 2/5" in text_result.stdout
     assert "Guesses (unproven, not fixed): 2 (matching truth 1, false alarms 1)" in text_result.stdout
     assert "Proven false alarms: 1" in text_result.stdout
+    assert "Untested: no" in text_result.stdout
+    assert "Goal mode:" not in text_result.stdout
+
+
+def test_score_autodebug_script_renders_untested_and_goal_mode(tmp_path):
+    run_dir = tmp_path / "goal-run"
+    run_dir.mkdir()
+    run = {
+        "run_id": "goal-untested",
+        "status": "untested",
+        "stop_reason": "untested",
+        "model": "scripted",
+        "adapter": {"name": "generic"},
+        "mode": "goal",
+        "goal": "Add a fizzbuzz module",
+        "untested": True,
+        "untested_reason": "make: not found in the local Docker image",
+        "elapsed_seconds": 0.25,
+        "tokens": {
+            "prompt_tokens": 20,
+            "completion_tokens": 10,
+            "total_tokens": 30,
+        },
+        "model_calls": 2,
+        "original_unchanged": True,
+        "candidates": [],
+    }
+    (run_dir / "run.json").write_text(json.dumps(run), encoding="utf-8")
+    ground = tmp_path / "ground.json"
+    ground.write_text(
+        json.dumps({"fixture": "unseen_goal", "bugs": []}), encoding="utf-8"
+    )
+    script = REPO_ROOT / "scripts" / "score_autodebug_run.py"
+    json_result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            str(run_dir),
+            "--ground-truth",
+            str(ground),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    score = json.loads(json_result.stdout)
+    assert score["mode"] == "goal"
+    assert score["goal"] == "Add a fizzbuzz module"
+    assert score["untested"] is True
+    assert score["untested_reason"] == "make: not found in the local Docker image"
+    assert score["status"] == "untested"
+    assert score["found_count"] == 0
+    assert score["candidates"] == []
+    text_result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            str(run_dir),
+            "--ground-truth",
+            str(ground),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = text_result.stdout
+    assert "Run: status=untested stop=untested" in out
+    assert "Untested: yes — make: not found in the local Docker image" in out
+    assert "Goal mode: Add a fizzbuzz module" in out
+    assert "Planted bugs found (proven): 0/0" in out
 
 
 # ---------------------------------------------------------------------------
@@ -2251,6 +3897,19 @@ def test_engine_real_docker_scripted_fix(
     )
     state = tmp_path / "state"
     sandbox = AutoDebugSandbox(APEX_IMAGE, timeout=90)
+    project_config = None
+    if adapter_name == "typescript":
+        # This frozen local image carries tsc under /opt/apex; keep that
+        # image-specific toolchain path in the test override, not engine code.
+        project_config = {
+            "environment": {
+                "PATH": (
+                    "/opt/apex/node_modules/.bin:/usr/local/sbin:/usr/local/bin:"
+                    "/usr/sbin:/usr/bin:/sbin:/bin"
+                ),
+                "NODE_PATH": "/opt/apex/node_modules",
+            }
+        }
     engine = AutoDebugEngine(
         state,
         model=sandbox_engine_model(model),
@@ -2259,6 +3918,7 @@ def test_engine_real_docker_scripted_fix(
         model_timeout=120,
         test_timeout=90,
         max_seconds=300,
+        project_config=project_config,
     )
     result = engine.run(fixture, run_id=f"live-{fixture_name}")
     run_dir = state / "runs" / f"live-{fixture_name}"
@@ -2296,3 +3956,140 @@ def test_engine_real_docker_scripted_fix(
 
 def sandbox_engine_model(model: ScriptedModel) -> ScriptedModel:
     return model
+
+
+def test_engine_rejects_state_inside_source_without_creating_run_dir(tmp_path):
+    source = tmp_path / "repo"
+    source.mkdir()
+    (source / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    state = source / ".lie-state"
+    engine = AutoDebugEngine(state, model=ScriptedModel(), sandbox=ScriptedSandbox([]))
+    with pytest.raises(ValueError, match="outside the source repository"):
+        engine.run(source, run_id="inside-state")
+    assert not state.exists()
+
+
+def test_engine_marks_unexpected_crash_and_interrupt_honestly(tmp_path, monkeypatch):
+    source = tmp_path / "repo"
+    source.mkdir()
+    (source / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    state = tmp_path / "state"
+    engine = AutoDebugEngine(state, model=ScriptedModel(), sandbox=ScriptedSandbox([]))
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(engine, "_prepare_source", boom)
+    with pytest.raises(RuntimeError, match="boom"):
+        engine.run(source, run_id="crash-run")
+    run_json = json.loads((state / "runs" / "crash-run" / "run.json").read_text())
+    assert run_json["status"] == "couldnt_check"
+    assert run_json["stop_reason"] == "run_error"
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(engine, "_prepare_source", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        engine.run(source, run_id="interrupt-run")
+    int_json = json.loads((state / "runs" / "interrupt-run" / "run.json").read_text())
+    assert int_json["status"] == "interrupted"
+    assert int_json["stop_reason"] == "interrupted"
+
+
+def test_engine_handles_protected_test_error_during_fix_phase(tmp_path, monkeypatch):
+    from lie.autodebug.engine import ProtectedTestError
+
+    project = _make_project(tmp_path)
+    state = tmp_path / "state"
+    sandbox = ScriptedSandbox(
+        [
+            _baseline(),
+            _sandbox_result(1, _proof_failure()),
+        ]
+    )
+    model = ScriptedModel(
+        reviews=[_review_payload(_bug())],
+        proofs=[_proof_payload()],
+    )
+    engine = AutoDebugEngine(state, model=model, sandbox=sandbox)
+    called = False
+
+    def tampered(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise ProtectedTestError("tampered protected test")
+
+    monkeypatch.setattr(engine, "_fix_candidate", tampered)
+    result = engine.run(project, run_id="fix-protected")
+    assert called, result["candidates"]
+    assert result["status"] == "couldnt_check"
+    assert result["stop_reason"] == "protected_test_violation"
+    assert engine._current_proof_path is None
+    assert engine._current_proof_hash is None
+
+
+def test_autodebug_sandbox_negative_exit_and_oom_not_timeout(tmp_path, monkeypatch):
+    from lie.autodebug import sandbox as ad_sandbox
+    from lie.autodebug.adapters.python import PythonAdapter
+
+    monkeypatch.setattr(ad_sandbox, "docker_host", lambda: "unix:///tmp/fake.sock")
+    monkeypatch.setattr(ad_sandbox.AutoDebugSandbox, "_preflight_image", lambda *args: None)
+
+    def make_fake_popen(exit_code):
+        class FakeStdout:
+            def fileno(self):
+                return 1
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+        class FakeProc:
+            def __init__(self, *args, **kwargs):
+                self.stdout = FakeStdout()
+                self._done = False
+
+            def poll(self):
+                return exit_code if self._done else None
+
+            def wait(self, timeout=None):
+                self._done = True
+                return exit_code
+
+            def kill(self):
+                self._done = True
+
+        return FakeProc
+
+    class FakeSel:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def register(self, *args):
+            pass
+
+        def select(self, timeout):
+            return [object()]
+
+    reads = iter([b""])
+    monkeypatch.setattr(ad_sandbox.selectors, "DefaultSelector", FakeSel)
+    monkeypatch.setattr(ad_sandbox.os, "read", lambda fd, n: next(reads, b""))
+    monkeypatch.setattr(ad_sandbox.subprocess, "Popen", make_fake_popen(-9))
+    with pytest.raises(ad_sandbox.SandboxError, match="exit -9"):
+        ad_sandbox.AutoDebugSandbox("python:3.12-slim", timeout=30).run_tests(
+            tmp_path, PythonAdapter()
+        )
+
+    reads = iter([b""])
+    monkeypatch.setattr(ad_sandbox.subprocess, "Popen", make_fake_popen(137))
+    oom = ad_sandbox.AutoDebugSandbox("python:3.12-slim", timeout=30).run_tests(
+        tmp_path, PythonAdapter()
+    )
+    assert oom.returncode == 137
+    assert oom.timed_out is False

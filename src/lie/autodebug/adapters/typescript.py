@@ -14,6 +14,8 @@ _TEST_BASENAME = re.compile(
 )
 _TEST_DIRS = {"tests", "test", "__tests__", "spec"}
 _TRUTHY_START = re.compile(r"^\s*(?:not ok\s+\d+\s+-\s+)(.+?)\s*$")
+_TAP_OK = re.compile(r"^\s*ok\s+\d+\s+-\s+(.+?)\s*$")
+_SPEC_OK = re.compile(r"^\s*✔\s+(.+?)\s*$")
 _SPEC_FAIL = re.compile(r"^\s*✖\s+(.+?)\s*$")
 _ASSERTION_MARKERS = (
     "ERR_ASSERTION",
@@ -81,7 +83,7 @@ class TypeScriptAdapter(Adapter):
     display_name = "JavaScript/TypeScript"
     language = "javascript/typescript"
     source_suffixes = JS_TS_SUFFIXES
-    default_image = "lie-apex-test:phase2-frozen"
+    default_image = "node:22-bookworm-slim"
     framework = "package script / tsc + node --test / node --test"
 
     def detect(self, root: Path) -> int:
@@ -121,7 +123,7 @@ class TypeScriptAdapter(Adapter):
             return True
         return count_files(root, (".ts", ".tsx", ".mts", ".cts")) > 0
 
-    def test_commands(self, root: Path) -> list[str]:
+    def _package_test_script(self, root: Path) -> str | None:
         package = _package_json(root)
         scripts = package.get("scripts")
         script = scripts.get("test") if isinstance(scripts, dict) else None
@@ -130,30 +132,53 @@ class TypeScriptAdapter(Adapter):
             and script.strip()
             and "no test specified" not in script
         ):
+            return script
+        return None
+
+    def build_system(self, root: Path) -> str:
+        if self._package_test_script(root) is not None:
+            return "npm script"
+        if self._has_ts_sources(root):
+            return "tsc + node --test"
+        return "node --test"
+
+    def _compile_command(self, root: Path) -> str:
+        if (root / "tsconfig.json").is_file():
+            return "tsc -p tsconfig.json"
+        return (
+            "tsc --outDir .autodebug-build --module commonjs --target es2020 "
+            "--moduleResolution node --skipLibCheck --esModuleInterop "
+            "$(find . -name '*.ts' -not -path './node_modules/*' "
+            "-not -path './.autodebug-build/*')"
+        )
+
+    def build_commands(self, root: Path) -> list[str]:
+        if self._package_test_script(root) is not None:
+            return []
+        if self._has_ts_sources(root):
+            return [self._compile_command(root)]
+        return []
+
+    def test_commands(self, root: Path) -> list[str]:
+        if self._package_test_script(root) is not None:
             return ["npm test"]
         if self._has_ts_sources(root):
-            out_dir = _tsconfig_out_dir(root)
-            if (root / "tsconfig.json").is_file():
-                compile_cmd = "tsc -p tsconfig.json"
-            else:
-                compile_cmd = (
-                    "tsc --outDir .autodebug-build --module commonjs --target es2020 "
-                    "--moduleResolution node --skipLibCheck --esModuleInterop "
-                    "$(find . -name '*.ts' -not -path './node_modules/*' "
-                    "-not -path './.autodebug-build/*')"
-                )
-                out_dir = ".autodebug-build"
+            out_dir = (
+                _tsconfig_out_dir(root)
+                if (root / "tsconfig.json").is_file()
+                else ".autodebug-build"
+            )
             run_cmd = (
                 f"find {out_dir} -type f \\( -name '*.test.js' -o -name '*.spec.js' "
                 "-o -name 'test_*.js' -o -name '*_test.js' \\) -print0 "
                 "| xargs -0 -r node --test --test-reporter=tap"
             )
-            return [compile_cmd, run_cmd]
+            return [run_cmd]
         return ["node --test --test-reporter=tap"]
 
     def environment(self, root: Path) -> dict[str, str]:
         return {
-            "NODE_PATH": "/opt/apex/node_modules",
+            "NODE_PATH": "/usr/local/lib/node_modules",
             "npm_config_update_notifier": "false",
             "npm_config_fund": "false",
             "npm_config_audit": "false",
@@ -161,27 +186,73 @@ class TypeScriptAdapter(Adapter):
 
     def read_errors(self, output: str, returncode: int) -> RunAnalysis:
         failed: list[str] = []
+        passed_tests: list[str] = []
+        skipped_tests: list[str] = []
+        assertion_failed: list[str] = []
+        current_fail: str | None = None
         for line in output.splitlines():
             match = _TRUTHY_START.match(line)
             if match:
                 name = match.group(1).strip()
                 if name and name not in failed:
                     failed.append(name)
+                current_fail = name or None
+                continue
+            tap_ok = _TAP_OK.match(line)
+            if tap_ok:
+                raw_name = tap_ok.group(1).strip()
+                skip_match = re.search(r"\s+#\s*SKIP\b", raw_name, re.IGNORECASE)
+                if skip_match:
+                    name = raw_name[: skip_match.start()].strip()
+                    if name and name not in skipped_tests:
+                        skipped_tests.append(name)
+                else:
+                    name = raw_name
+                    if name and name not in passed_tests:
+                        passed_tests.append(name)
+                current_fail = None
                 continue
             spec = _SPEC_FAIL.match(line)
             if spec:
                 name = spec.group(1).strip()
                 if name and not name.startswith("failing tests") and name not in failed:
                     failed.append(name)
+                current_fail = name or None
+                continue
+            spec_ok = _SPEC_OK.match(line)
+            if spec_ok:
+                name = spec_ok.group(1).strip()
+                if "skipped" in name.casefold():
+                    if name not in skipped_tests:
+                        skipped_tests.append(name)
+                elif name and name not in passed_tests:
+                    passed_tests.append(name)
+                current_fail = None
+                continue
+            if current_fail and any(
+                marker in line for marker in _ASSERTION_MARKERS
+            ):
+                if current_fail not in assertion_failed:
+                    assertion_failed.append(current_fail)
         passed_tap = re.search(r"(?m)^# pass (\d+)", output)
         failed_tap = re.search(r"(?m)^# fail (\d+)", output)
+        skipped_tap = re.search(r"(?m)^# skipped (\d+)", output)
         passed_spec = re.search(r"ℹ pass (\d+)", output)
         failed_spec = re.search(r"ℹ fail (\d+)", output)
+        skipped_spec = re.search(r"ℹ skipped (\d+)", output)
         passed_match = passed_tap or passed_spec
         failed_match = failed_tap or failed_spec
+        skipped_match = skipped_tap or skipped_spec
         passed = int(passed_match.group(1)) if passed_match else None
         failed_count = int(failed_match.group(1)) if failed_match else None
-        assertion = any(marker in output for marker in _ASSERTION_MARKERS)
+        skipped_count: int | None = None
+        if skipped_match:
+            skipped_count = int(skipped_match.group(1))
+        elif passed_match or failed_match or passed_tests or failed:
+            skipped_count = 0
+        assertion = bool(assertion_failed) or any(
+            marker in output for marker in _ASSERTION_MARKERS
+        )
         syntax = any(marker in output for marker in _SYNTAX_MARKERS)
         relevant = [
             line.strip()
@@ -207,6 +278,10 @@ class TypeScriptAdapter(Adapter):
             assertion_failure=assertion,
             syntax_or_import_error=syntax,
             summary=summary,
+            assertion_failed_tests=tuple(assertion_failed),
+            passed_tests=tuple(passed_tests),
+            skipped_tests=tuple(skipped_tests),
+            skipped_count=skipped_count,
         )
 
     def is_source_path(self, relative: str) -> bool:
@@ -235,8 +310,10 @@ class TypeScriptAdapter(Adapter):
                 "`const test = require('node:test'); const assert = require('node:assert/strict');` "
                 "and a test body that asserts the correct expected behavior. Import the code "
                 "under test with a relative `require` from the tests directory (for example "
-                "`require('../src/pricing')`). The test must fail on the current buggy code and "
-                "pass once the bug is fixed. Do not modify any existing file."
+                "`require('../src/pricing')`). Use CommonJS `module.exports`/`require` if the "
+                "project uses it, or JavaScript import syntax only when the project is ESM. "
+                "The test must fail on the current buggy code and pass once the bug is fixed. "
+                "Do not modify any existing file."
             )
         return (
             f"Write a complete NEW TypeScript test file at `{relative}`. It is compiled by "

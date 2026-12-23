@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path, PurePosixPath
 
@@ -15,6 +16,27 @@ from .base import (
 )
 
 GO_SUFFIXES = (".go",)
+_TEST_RESULT_LINE = re.compile(r"^\s*---\s+(PASS|FAIL|SKIP):\s+(\S+)")
+_ASSERTION_HINTS = (
+    "got ",
+    "want ",
+    "expected",
+    "assert",
+    "error",
+    "Error",
+    "fatal",
+)
+_SYNTAX_MARKERS = (
+    "[build failed]",
+    "cannot find package",
+    "undefined:",
+    "syntax error",
+    "expected 'package'",
+    "no required module provides package",
+    "failed to build",
+    "setup failed",
+    "no Go files",
+)
 
 
 class GoAdapter(Adapter):
@@ -36,6 +58,11 @@ class GoAdapter(Adapter):
             score += 1
         return score
 
+    def build_system(self, root: Path) -> str:
+        if (root / "go.mod").is_file():
+            return "go modules"
+        return "go toolchain"
+
     def install_commands(self, root: Path) -> list[str]:
         go_mod = root / "go.mod"
         if not go_mod.is_file():
@@ -45,8 +72,11 @@ class GoAdapter(Adapter):
             return ["go mod download"]
         return []
 
+    def build_commands(self, root: Path) -> list[str]:
+        return ["go build ./..."]
+
     def test_commands(self, root: Path) -> list[str]:
-        return ["go test ./..."]
+        return ["go test -v ./..."]
 
     def environment(self, root: Path) -> dict[str, str]:
         return {
@@ -57,36 +87,63 @@ class GoAdapter(Adapter):
 
     def read_errors(self, output: str, returncode: int) -> RunAnalysis:
         failed: list[str] = []
-        for match in re.finditer(r"(?m)^--- FAIL:\s+(\S+)", output):
-            name = match.group(1)
-            if name not in failed:
+        passed_tests: list[str] = []
+        skipped_tests: list[str] = []
+        assertion_failed: list[str] = []
+        lines = output.splitlines()
+        positions: list[tuple[int, str, str]] = []
+        for index, line in enumerate(lines):
+            match = _TEST_RESULT_LINE.match(line)
+            if not match:
+                continue
+            status, name = match.groups()
+            positions.append((index, status, name))
+            if status == "FAIL" and name not in failed:
                 failed.append(name)
-        syntax = any(
-            marker in output
-            for marker in (
-                "[build failed]",
-                "cannot find package",
-                "undefined:",
-                "syntax error",
-                "expected 'package'",
-                "no required module provides package",
+            elif status == "PASS" and name not in passed_tests:
+                passed_tests.append(name)
+            elif status == "SKIP" and name not in skipped_tests:
+                skipped_tests.append(name)
+
+        for position, (index, status, name) in enumerate(positions):
+            if status != "FAIL":
+                continue
+            end = positions[position + 1][0] if position + 1 < len(positions) else len(lines)
+            segment = "\n".join(lines[index + 1 : end])
+            looks_panic = "panic:" in segment and not any(
+                hint in segment for hint in _ASSERTION_HINTS
             )
-        )
-        passed_match = re.search(r"(?m)^ok\s+\S+", output)
-        passed_count = len(re.findall(r"(?m)^ok\s+\S+", output))
-        assertion = bool(failed) and not syntax
-        lines = [line.strip() for line in output.splitlines() if line.strip()]
-        summary = clip(lines[-1]) if lines else ""
+            if segment.strip() and not looks_panic:
+                if name not in assertion_failed:
+                    assertion_failed.append(name)
+            elif not segment.strip():
+                # A failure with no diagnostic still came from testing.T failing.
+                if name not in assertion_failed:
+                    assertion_failed.append(name)
+
+        syntax = any(marker in output for marker in _SYNTAX_MARKERS)
+        if syntax:
+            assertion_failed = []
+        assertion = bool(failed) and bool(assertion_failed) and not syntax
+        failed_count = len(failed) if failed else (0 if returncode == 0 else None)
+        passed_count = len(passed_tests) if (passed_tests or failed or skipped_tests) else None
+        skipped_count = len(skipped_tests) if (passed_tests or failed or skipped_tests) else None
+        meaningful = [line.strip() for line in lines if line.strip()]
+        summary = clip(meaningful[-1]) if meaningful else ""
         return RunAnalysis(
             returncode=returncode,
             failed_tests=tuple(failed),
             error_tests=(),
-            passed_count=passed_count if (passed_match or failed) else None,
-            failed_count=len(failed) if failed else (0 if returncode == 0 else None),
+            passed_count=passed_count,
+            failed_count=failed_count,
             error_count=0 if returncode == 0 else None,
             assertion_failure=assertion,
             syntax_or_import_error=syntax,
             summary=summary,
+            assertion_failed_tests=tuple(assertion_failed),
+            passed_tests=tuple(passed_tests),
+            skipped_tests=tuple(skipped_tests),
+            skipped_count=skipped_count,
         )
 
     def is_test_path(self, relative: str) -> bool:
@@ -98,8 +155,6 @@ class GoAdapter(Adapter):
         return parts[-1].endswith("_test.go")
 
     def _first_package(self, root: Path) -> tuple[str, str]:
-        import os
-
         candidate = first_matching_relative(root, (".go",))
         if not candidate:
             return ".", "main"
@@ -157,6 +212,6 @@ class GoAdapter(Adapter):
             f"(same package as the existing files in `{directory}`), so package functions can "
             "be called directly. Write `func TestAutoDebug... (t *testing.T) { ... }` using the "
             "standard `testing` package and `t.Fatalf` for a clear assertion failure. The whole "
-            "suite runs with `go test ./...`. The test must fail on the current buggy code and "
+            "suite runs with `go test -v ./...`. The test must fail on the current buggy code and "
             f"pass once the bug is fixed. Do not modify any existing file.{import_note}"
         )

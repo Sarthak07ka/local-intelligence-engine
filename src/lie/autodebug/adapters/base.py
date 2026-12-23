@@ -44,6 +44,10 @@ class RunAnalysis:
     assertion_failure: bool = False
     syntax_or_import_error: bool = False
     summary: str = ""
+    assertion_failed_tests: tuple[str, ...] = ()
+    passed_tests: tuple[str, ...] = ()
+    skipped_tests: tuple[str, ...] = ()
+    skipped_count: int | None = None
 
     @property
     def failed_ids(self) -> tuple[str, ...]:
@@ -60,6 +64,10 @@ class RunAnalysis:
             "assertion_failure": self.assertion_failure,
             "syntax_or_import_error": self.syntax_or_import_error,
             "summary": self.summary,
+            "assertion_failed_tests": list(self.assertion_failed_tests),
+            "passed_tests": list(self.passed_tests),
+            "skipped_tests": list(self.skipped_tests),
+            "skipped_count": self.skipped_count,
         }
 
 
@@ -159,16 +167,32 @@ class Adapter(ABC):
     def environment(self, root: Path) -> dict[str, str]:
         return {}
 
+    def build_system(self, root: Path) -> str:
+        """Return a short name for the detected build system."""
+        return ""
+
+    def build_commands(self, root: Path) -> list[str]:
+        """Return project build commands run before tests (after install)."""
+        return []
+
+    def check_available(self, root: Path) -> str | None:
+        """Return a reason when the project has no runnable test command."""
+        if not self.test_commands(root):
+            return "no test command was detected for this project"
+        return None
+
     def is_source_path(self, relative: str) -> bool:
         suffix = PurePosixPath(relative).suffix.lower()
         return suffix in self.source_suffixes and not self.is_test_path(relative)
 
-    def to_dict(self) -> dict[str, object]:
+    def to_dict(self, root: Path | None = None) -> dict[str, object]:
+        build_system = self.build_system(root) if root is not None else ""
         return {
             "name": self.name,
             "display_name": self.display_name,
             "language": self.language,
             "framework": self.framework,
+            "build_system": build_system,
             "source_suffixes": list(self.source_suffixes),
             "default_image": self.default_image,
         }

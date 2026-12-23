@@ -126,6 +126,10 @@ def score(run: dict[str, Any], truth: dict[str, Any]) -> dict[str, Any]:
         "stop_reason": run.get("stop_reason"),
         "model": run.get("model"),
         "adapter": (run.get("adapter") or {}).get("name"),
+        "mode": run.get("mode") or "review",
+        "goal": run.get("goal"),
+        "untested": bool(run.get("untested")),
+        "untested_reason": run.get("untested_reason"),
         "elapsed_seconds": run.get("elapsed_seconds"),
         "tokens": run.get("tokens") or {},
         "model_calls": run.get("model_calls"),
@@ -165,14 +169,27 @@ def render_text(result: dict[str, Any]) -> str:
             f"tokens={int(tokens.get('total_tokens') or 0)} "
             f"calls={result.get('model_calls')}"
         ),
-        f"  Original fixture unchanged: {result.get('original_unchanged')}",
-        (
-            f"  Planted bugs found (proven): {result.get('found_count')}/"
-            f"{result.get('ground_truth_count')} "
-            f"(fixed {result.get('fixed_count')}, "
-            f"proven-unfixed {result.get('proven_unfixed_count')})"
-        ),
     ]
+    if result.get("untested"):
+        lines.append(
+            "  Untested: yes — "
+            + str(result.get("untested_reason") or "test command could not be run")
+        )
+    else:
+        lines.append("  Untested: no")
+    if result.get("mode") == "goal" or result.get("goal"):
+        lines.append(f"  Goal mode: {result.get('goal') or '(no goal recorded)'}")
+    lines.extend(
+        [
+            f"  Original fixture unchanged: {result.get('original_unchanged')}",
+            (
+                f"  Planted bugs found (proven): {result.get('found_count')}/"
+                f"{result.get('ground_truth_count')} "
+                f"(fixed {result.get('fixed_count')}, "
+                f"proven-unfixed {result.get('proven_unfixed_count')})"
+            ),
+        ]
+    )
     if result["found_ids"]:
         lines.append(f"  Found IDs: {', '.join(result['found_ids'])}")
     if result["missed_ground_truth"]:

@@ -46,9 +46,19 @@ def build_report(run: dict[str, Any]) -> str:
     lines.append(f"# Auto Debug Report: {run.get('run_id', '(unknown)')}")
     lines.append("")
     lines.append(f"- **Status:** {run.get('status', 'unknown')}")
+    if run.get("untested"):
+        lines.append(
+            f"- **Untested:** yes — {_cell(run.get('untested_reason') or baseline.get('error') or 'test command could not be run', 400)}"
+        )
+    if run.get("mode") == "goal":
+        lines.append(
+            f"- **Goal mode:** {_cell(run.get('goal') or '(no goal recorded)', 400)}"
+        )
     lines.append(f"- **Stop reason:** {run.get('stop_reason') or 'none'}")
     lines.append(f"- **Model:** `{run.get('model', '')}`")
     lines.append(f"- **Adapter:** {adapter.get('display_name', 'unknown')} ({adapter.get('framework', '')})")
+    if adapter.get("build_system"):
+        lines.append(f"- **Build system:** {adapter.get('build_system')}")
     lines.append(f"- **Result:** {len(proven)} proven ({len(fixed)} fixed, {len(unfixed)} unfixed), {len(guesses)} unproven guesses, {len(not_checked)} not checked")
     lines.append(f"- **Elapsed:** {float(run.get('elapsed_seconds') or 0.0):.1f}s ({format_duration(run.get('elapsed_seconds'))})")
     lines.append(
@@ -91,34 +101,47 @@ def build_report(run: dict[str, Any]) -> str:
     lines.append("")
     if proven:
         for item in proven:
-            fixed = item.get("status") == "fixed"
+            is_fixed = item.get("status") == "fixed"
+            proof_attempts = item.get("proof_attempts") or []
+            valid = next(
+                (attempt for attempt in proof_attempts if attempt.get("status") == "valid"),
+                None,
+            )
+            valid_analysis = (
+                ((valid or {}).get("result") or {}).get("analysis") or {}
+            )
+            if valid_analysis.get("syntax_or_import_error"):
+                failure_kind = (
+                    "failed on the original code because the requested functionality "
+                    "is missing or does not compile"
+                )
+            else:
+                failure_kind = "failed on the original code (assertion failure)"
             outcome = (
-                "failed on the original code (assertion failure), then passed after the fix"
-                if fixed
-                else "failed on the original code (assertion failure); no attempted fix passed verification"
+                f"{failure_kind}, then passed after the fix"
+                if is_fixed
+                else f"{failure_kind}; no attempted fix passed verification"
             )
             lines.append(
                 f"- **Bug {int(item.get('index', 0)):02d}** proof test `{item.get('proof_test_path', '')}` "
                 f"{outcome}; "
                 f"branch `{item.get('branch', '')}`, proof commit `{item.get('proof_commit', '')}`"
             )
-            proof_attempts = item.get("proof_attempts") or []
-            valid = next(
-                (attempt for attempt in proof_attempts if attempt.get("status") == "valid"),
-                None,
-            )
             if valid:
-                analysis = (valid.get("result") or {}).get("analysis") or {}
-                failure_summary = analysis.get("summary") or item.get("proof_failure_summary")
+                failure_summary = valid_analysis.get("summary") or item.get(
+                    "proof_failure_summary"
+                )
                 if failure_summary:
                     lines.append(f"  - Failing proof result: {failure_summary}")
-                failed_ids = analysis.get("failed_tests") or analysis.get("error_tests") or []
+                failed_ids = valid_analysis.get("failed_tests") or valid_analysis.get(
+                    "error_tests"
+                ) or []
                 if failed_ids:
                     lines.append(f"  - Failing test IDs: {', '.join(str(x) for x in failed_ids[:5])}")
             if item.get("status") == "fixed":
                 lines.append("  - Verification after fix: full test suite passed with no new failures.")
             elif item.get("fix_attempts"):
-                lines.append("  - Proof test currently fails against the latest attempted fix; the full suite did not pass.")
+                lines.append("  - No attempted fix passed verification; the proof test and full suite did not pass after any fix attempt.")
             else:
                 lines.append("  - Fix verification: not completed (see What failed).")
     else:
@@ -199,6 +222,16 @@ def build_report(run: dict[str, Any]) -> str:
     gaps: list[str] = []
     if run.get("status") == "couldnt_check":
         gaps.append(f"Run verification could not complete (stop reason: {run.get('stop_reason') or 'unknown'}).")
+    if run.get("status") == "untested" or run.get("untested"):
+        gaps.append(
+            "Run marked untested: "
+            + str(
+                run.get("untested_reason")
+                or baseline.get("error")
+                or baseline.get("reason")
+                or "project test command could not be run"
+            )
+        )
     if baseline.get("ran") is False:
         detail = baseline.get("error") or baseline.get("reason") or "baseline not run"
         gaps.append(f"Baseline tests were not run or did not finish: {detail}")
@@ -252,8 +285,59 @@ def build_report(run: dict[str, Any]) -> str:
     lines.append(f"- Limits: max_bugs={limits.get('max_bugs')}, max_seconds={limits.get('max_seconds')}, max_tokens={limits.get('max_tokens')}, proof_attempts={limits.get('proof_attempts')}, fix_attempts={limits.get('fix_attempts')}")
     lines.append("")
 
+    lines.append("## Project configuration")
+    lines.append("")
+    config = run.get("project_config") or {}
+    if config:
+        if run.get("project_config_file"):
+            lines.append(f"- Generated config: `{run.get('project_config_file')}`")
+        lines.append(
+            f"- Language: {config.get('language', '')}; adapter: {config.get('adapter', '')}; "
+            f"framework: {config.get('framework', '')}; build system: {config.get('build_system', '')}"
+        )
+        lines.append(f"- Image: `{config.get('image', run.get('image', ''))}`")
+        for key in ("install_commands", "build_commands", "test_commands"):
+            commands = config.get(key) or []
+            lines.append(
+                f"- {key.replace('_', ' ').capitalize()}: "
+                + (", ".join(f"`{command}`" for command in commands) or "(none)")
+            )
+        env_keys = sorted((config.get("environment") or {}).keys())
+        lines.append(
+            "- Environment overrides: " + (", ".join(env_keys) if env_keys else "(none)")
+        )
+        suffixes = config.get("source_suffixes") or []
+        if suffixes:
+            lines.append(f"- Source suffixes: {', '.join(str(item) for item in suffixes)}")
+    else:
+        lines.append("- No generated project config was recorded for this run.")
+    lines.append("")
+
     lines.append("## Baseline")
     lines.append("")
+    baseline_tests = run.get("baseline_tests")
+    if isinstance(baseline_tests, dict):
+        status = baseline_tests.get("status", "unknown")
+        files = baseline_tests.get("files") or []
+        if status == "created":
+            lines.append(
+                f"- Baseline tests were created before review: {', '.join(files)} "
+                f"(commit `{baseline_tests.get('commit', '')}`)."
+            )
+        else:
+            lines.append(
+                "- Baseline tests were not created"
+                + (f": {baseline_tests.get('reason')}" if baseline_tests.get("reason") else ".")
+            )
+            attempts = baseline_tests.get("attempts") or []
+            if attempts:
+                lines.append(
+                    "  - Baseline test creation attempts: "
+                    + "; ".join(
+                        f"#{attempt.get('attempt')} {_cell(_attempt_reason(attempt), 140)}"
+                        for attempt in attempts
+                    )
+                )
     if baseline.get("ran"):
         commands = " ; ".join(f"`{command}`" for command in baseline.get("commands") or [])
         lines.append(f"- Image: `{run.get('image', '')}`")
@@ -272,9 +356,23 @@ def build_report(run: dict[str, Any]) -> str:
         if baseline_failures:
             lines.append(f"- Existing failing tests: {', '.join(baseline_failures[:10])}")
     else:
-        lines.append(f"- Baseline not completed: {baseline.get('reason') or 'unknown'}")
+        if baseline.get("reason") == "untested":
+            lines.append("- Baseline not run: project marked untested.")
+        else:
+            lines.append(f"- Baseline not completed: {baseline.get('reason') or 'unknown'}")
         if baseline.get("error"):
             lines.append(f"- Error: {baseline.get('error')}")
+    current_baseline = run.get("current_baseline")
+    if isinstance(current_baseline, dict) and current_baseline.get("ran"):
+        current_analysis = current_baseline.get("analysis") or {}
+        lines.append(
+            f"- Current baseline after verified fix commit `{current_baseline.get('fix_commit', '')}`: "
+            f"returncode={current_baseline.get('returncode')}, "
+            f"passed={current_analysis.get('passed_count')}, failed={current_analysis.get('failed_count')}, "
+            f"errors={current_analysis.get('error_count')}"
+        )
+        if current_analysis.get("summary"):
+            lines.append(f"  - Summary: {current_analysis.get('summary')}")
     lines.append("")
 
     lines.append("## Repository review and skipped files")
@@ -337,6 +435,8 @@ def build_report(run: dict[str, Any]) -> str:
     lines.append("- Report: `report.md`")
     lines.append("- Events: `events.jsonl`")
     lines.append("- Model calls: `calls.jsonl`")
+    if run.get("project_config_file"):
+        lines.append(f"- Generated project config: `{run.get('project_config_file')}`")
     if review.get("unit_count"):
         lines.append("- Review units: `review.jsonl`")
     lines.append("")

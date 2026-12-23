@@ -15,6 +15,7 @@ from .engine import (
     AutoDebugEngine,
 )
 from .model import DEFAULT_MODEL, DEFAULT_MODEL_TIMEOUT, DEFAULT_NUM_CTX
+from .project_config import load_project_config_file
 from .sandbox import DEFAULT_TEST_TIMEOUT
 
 
@@ -29,7 +30,17 @@ def register(commands) -> None:
     parser.add_argument(
         "--language",
         default="auto",
-        help="auto, python, typescript/javascript, java, go, rust or cpp/c++",
+        help="auto, python, typescript/javascript, java, go, rust, cpp/c++ or generic",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Local project-config.json override file (language, image, commands, environment)",
+    )
+    parser.add_argument(
+        "--goal",
+        default=None,
+        help="Implement a requested feature/change instead of reviewing for bugs (goal mode)",
     )
     parser.add_argument("--max-bugs", type=int, default=DEFAULT_MAX_BUGS)
     parser.add_argument(
@@ -65,6 +76,9 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("--max-bugs must be between 1 and 20")
     if args.max_tokens <= 0:
         raise ValueError("--max-tokens must be positive")
+    project_config = (
+        load_project_config_file(args.config) if args.config else None
+    )
     state_dir = (args.state / "auto-debug").resolve()
     engine = AutoDebugEngine(
         state_dir,
@@ -82,6 +96,8 @@ def run(args: argparse.Namespace) -> int:
         test_timeout=args.test_timeout,
         model_timeout=args.model_timeout,
         num_ctx=args.num_ctx,
+        project_config=project_config,
+        goal=args.goal,
     )
     result = engine.run(args.source, run_id=args.run_id)
     report_path = Path(result["report_file"])
