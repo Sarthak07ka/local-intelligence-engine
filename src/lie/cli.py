@@ -45,6 +45,8 @@ def main() -> int:
     query.add_argument("repository", type=Path)
     query.add_argument("query")
     query.add_argument("--limit", type=int, choices=range(1, 65), default=8)
+    mcp = commands.add_parser("mcp")
+    mcp.add_argument("repository", type=Path)
     workflow = commands.add_parser("workflow")
     workflow.add_argument("workspace", type=Path)
     workflow.add_argument("manifest", type=Path)
@@ -55,6 +57,16 @@ def main() -> int:
     memory_cli.register(commands)
     research_cli.register(commands)
     args = parser.parse_args()
+    if args.command == "mcp":
+        try:
+            from .mcp_server import serve as serve_mcp
+        except ImportError:
+            parser.error("Install MCP support with pip install -e '.[mcp]'")
+        try:
+            serve_mcp(args.repository)
+        except (OSError, ValueError) as error:
+            parser.error(redact_output(str(error)))
+        return 0
     if args.command == "workflow":
         try:
             result, passed = asyncio.run(

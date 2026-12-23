@@ -10,7 +10,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install -e '.[server,dev]'
+      - run: python -m pip install -e '.[server,mcp,dev]'
       - run: ruff check .
       - run: docker pull python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
       - run: LIE_REQUIRE_DOCKER=1 pytest -q
