@@ -1,5 +1,9 @@
 # Handoff
 
-Read AGENTS.md first. Run `.venv/bin/pytest -q` and `.venv/bin/ruff check .`. The required Docker integration runs in GitHub Actions. Use README.md to reproduce manually.
+Read AGENTS.md, ARCHITECTURE.md and SECURITY.md first. The acceptance baseline is a trusted Python repository with failing unittest cases. Install with README.md and verify with `ruff check .`, `LIE_REQUIRE_DOCKER=1 pytest -q` and `npm --prefix desktop run build`. Browser acceptance requires Chromium and Docker. The Mac used for development has Ollama and Python 3.12 but lacks Docker.
 
-Next task after a green Docker run is Milestone 2 recovery. Repair attempts are immutable directories and SQLite transitions persist, but there is no resume protocol. Add explicit lease ownership, a recovery transition and deterministic before/after-crash tests. Keep the original repository untouched, and audit orphaned-container cleanup before calling recovery reliable.
+## Next implementation checkpoint
+
+Finish repository intelligence before increasing model autonomy. Add Tree-sitter grammars for Python, JavaScript and TypeScript with a reproducible incremental-index fixture. Test line provenance, syntax error recovery, file deletion and secret exclusion before adding vector ranking. Preserve the SQLite-only deployment and compare lexical retrieval against hybrid results on labeled queries.
+
+After that, add an independent verifier role with a typed artifact that separates code review from test evidence. Extend the graph for a real multi-file feature with shared integration verification. Add hosted provider failure matrices, persistent account-level budget controls, search/PDF research workflows and cited experiment artifacts. The current browser runs against FastAPI. Tauri and distribution require a native toolchain, packaging, permissions and tests. A complete security audit and comparative benchmarks remain open.

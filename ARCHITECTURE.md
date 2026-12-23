@@ -1,7 +1,21 @@
 # Architecture
 
-The CLI composes a model adapter, repository snapshot, Docker test runner, debugger and SQLite event store. The model proposes bounded file replacements as data. The user chooses the test command and controls acceptance. Workspace IDs are local UUIDs. The original repository is read only during the run. Docker tests run with networking disabled and a read-only repository mount. Later milestones extend these interfaces.
+The CLI and loopback FastAPI service compose typed adapters around a bounded Python repair runtime. The React workspace calls the same versioned HTTP service and follows durable events over SSE.
 
-## Model interface
+| Boundary | Contract |
+|---|---|
+| Source | Authorized UTF-8 Python snapshot, bounded file and aggregate size, clone-independent run directory |
+| Model | `Model.propose(goal, files, failure) -> Proposal`, with a plan, hypothesis and whole-file replacements |
+| Sandbox | `TestRunner.test(workspace) -> TestResult`, with observed exit code and bounded output |
+| Journal | Append-only SQLite transitions and immutable baseline/attempt directories |
+| Verification | Failing baseline, passing candidate test identities, approved export of the recorded digest |
+| Control | File lock for one worker per run, durable cooperative pause/cancel requests, bounded resume |
+| Context | Python AST spans and SQLite FTS5 with lexical ranking and source line provenance |
+| Workflow | User-authored acyclic task graph, bounded workers, individual repair artifacts and dependency outcomes |
+| Knowledge | Explicit project partitioning for memory notes, source excerpts and claims |
+| Extensions | Read-only repository search exposed through stdio MCP |
+| Collaboration | Independent Git copies from pinned commits, separate agent branches and object stores |
 
-Module `lie.model` exports `Proposal` (Pydantic model with plan: str, hypothesis: str, edits: dict[str, str]), `Model` (protocol with propose(goal: str, files: dict[str, str], failure: str) -> Proposal), `FixtureModel()` and `OllamaModel(model: str)`. Ollama defaults to loopback. The fixture changes calculator.py from subtracting to adding when the supplied source contains the fixture's exact bug.
+Docker has one fixed unittest command and mounts only source snapshots, read-only. Runtime edits cannot target unselected files and common test paths. A candidate may reach `awaiting_approval` only with qualifying sandbox evidence. Approval records export of a digest-matched patch. It does not change the source checkout.
+
+A hosted model requires explicit credential and data-transfer configuration. Hosting, scheduling, indexing and native packaging have independent interfaces. No background daemon is needed for CLI usage.

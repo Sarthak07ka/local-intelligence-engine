@@ -1,3 +1,9 @@
 # Known issues
 
-The initial snapshot supports UTF-8 Python files and standard-library unittest discovery. Dependency installation, configurable test commands, native test frameworks and non-Python projects are outside the current CLI. The model receives bounded source but file relevance ranking and context-window negotiation are pending. Full Git ignore matching, provenance-capable memory, recovery and cancellation are pending. On a host without Docker, use CI for the Docker fixture. No host execution fallback exists.
+- The repair runtime supports trusted UTF-8 Python repositories with existing source and a failing unittest baseline. Arbitrary commands, installing dependencies in the workspace, adding files and full Git ignore matching are out of scope in the current runtime.
+- Pause and cancellation are cooperative at step boundaries. A model or Docker call can finish before the request is observed. Deliberate process termination can leave a container requiring cleanup.
+- Test outcomes come from in-process unittest discovery and should be regarded as regression evidence, with the trust assumptions in SECURITY.md.
+- The hosted adapter uses explicit endpoint configuration and estimated per-run budgets. Provider streaming, account budget enforcement, discovery and live external verification remain pending.
+- The workflow scheduler coordinates user-authored repair graphs. Automatic team planning and independent multi-model review remain pending.
+- Research works with direct HTTPS and local UTF-8 inputs, with excerpts and reports. Search providers, PDF processing, contradiction detection and automated synthesis remain pending.
+- The workspace is a browser interface. Native Tauri packaging, side-by-side diffs, integrated terminal, visual checkpoint rollback, and additional settings screens remain pending.

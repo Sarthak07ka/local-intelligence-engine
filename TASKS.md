@@ -1,10 +1,18 @@
-# Tasks
+# Task registry
 
-| ID | Owner | Dependencies | Status | Acceptance | Files | Evidence |
-|---|---|---|---|---|---|---|
-| M0-R | Antigravity | None | Assigned | Linked evidence and alternatives | docs/research/ | Pending |
-| M1-M | OpenCode | Shared contracts | Assigned | Local Ollama and deterministic fixture adapter tests | src/lie/model.py, tests/test_model.py | Pending |
-| M1-C | Codex | M1-M | Active | Persisted isolated repair and real test evidence | Other runtime files | Pending |
-| M2-R | Codex | M1-C | In verification | Resume after interrupt, enforce retry limit, record cancellation | Runtime, CLI, journal, Docker CI | Host recovery tests passed, Docker CI pending |
-| M3-L | Antigravity / Codex | M1-C | Active | Bounded AST and FTS5 retrieval with provenance | src/lie/retrieval.py, tests/test_retrieval.py, CLI | 19 focused tests passed |
-| M3-M | Antigravity | None | Active | Scoped local SQLite memory with editing and expiry | src/lie/memory.py, tests/test_memory.py | Pending |
+| ID | Owner | Dependencies | Status | Acceptance | Files and evidence |
+|---|---|---|---|---|---|
+| M0-R | Antigravity | None | Verified | Public source and architecture alternatives | docs/research/foundation.md |
+| M1-M | OpenCode and Codex | M0-R | Verified | Structured local adapter and mock fixture | src/lie/model.py, tests/test_model.py, live qwen3 proposal |
+| M1-C | Codex | M1-M | Verified | Isolated failing-to-passing repair and reviewable patch | Runtime, sandbox, CLI and Docker CI |
+| M2-R | Codex | M1-C | Partial | Recovery, cancellation, pause, permissions and rollback | Runtime and journal, host and Docker tests. Rollback interface pending |
+| M3-L | Antigravity and Codex | M1-C | Partial | Bounded AST context and persistent hybrid index | Retrieval and source CLI tests. Tree-sitter and vectors pending |
+| M3-M | Antigravity and Codex | None | Verified | Explicitly scoped CRUD, expiry and export | Memory store and CLI tests |
+| M4 | Codex | M1-M | Partial | Local fallback and opted-in hosted requests with budgets | Gateway and adapter contract tests. No live hosted verification |
+| M5 | Antigravity and Codex | M2-R | Partial | Dependency-aware orchestration | Task graph and Docker fixture. Specialist review pending |
+| M6 | Antigravity and Codex | M3-M | Partial | Retrieved source, line evidence and report | Research store, CLI and live docs excerpt |
+| M7 | Codex | M2-R | Partial | Real event-driven workspace with approvals | Loopback FastAPI, React and Playwright CI |
+| M8 | Unassigned | M7 | Planned | Native packaged desktop runtime | Tauri toolchain required |
+| M9 | Codex | M3-L | Partial | Permission-scoped MCP extension | Real stdio search client test. Plugin and scheduler pending |
+| M10 | Unassigned | M8 | Planned | Comparative benchmarks and release audit | Smoke measurements recorded |
+| COLLAB | Codex | M0-R | Verified | Independent checkouts from one commit for separate AI apps | Duplicator tests and local two-copy demonstration |
