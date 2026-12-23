@@ -122,9 +122,9 @@ Apex's pytest fixture in `backend/tests/conftest.py` isolates `data/` and `regis
 
 ---
 
-## Phase 2 — Ten real Apex tasks (DRAFT, awaiting user approval)
+## Phase 2 — Ten real Apex tasks (FROZEN)
 
-Status: **DRAFT — not frozen. No Apex files have been edited, no pass tests written, no fixes written.** Do not start Phase 3 or touch Apex until the user approves this list. After approval: write the pass tests first, confirm they fail on the untouched baseline, record their hashes and a local freeze commit in Apex (no push), then start Phase 3/4.
+Status: **FROZEN on explicit user approval (2026-12-23).** The table below is the approved list; its hash is recorded under "Freeze record". Ten new pass-test files were written on a local Apex branch, each was run against the untouched baseline and failed for the expected reason, and the existing Apex suite/build remained green. No Apex fix has been written; Phase 3 builds the engine that must produce every fix unaided.
 
 Selection: 4 bugs, 4 small features, 2 harder tasks (Google Sign-In and live alert acknowledgement). All are grounded in gaps in the current Apex code and can be proven without paid APIs or real credentials.
 
@@ -153,12 +153,45 @@ Selection: 4 bugs, 4 small features, 2 harder tasks (Google Sign-In and live ale
 | **H1** | **Google Sign-In** (full-stack, no real credentials): OAuth login/callback/me/logout backend with signed `HttpOnly` session cookie and CSRF state cookie, plus header Sign in/Sign out control. No new dependencies and no secrets committed. | `backend/apex/config.py`, `backend/apex/api/routers/auth.py` (new), `backend/apex/api/main.py`, `frontend/src/api/client.ts`, `frontend/src/components/AppShell.tsx`, `.env.example` | `backend/tests/test_bench_h1_google_auth.py` (TestClient; monkeypatch `httpx.post`/`httpx.get` as the Google token/userinfo endpoints): login redirects 302 to Google with `client_id`, `redirect_uri`, `response_type=code`, `openid email profile` scope and random `state`; sets `apex_oauth_state` HttpOnly cookie; callback validates state (wrong state → 400), exchanges code, fetches userinfo, sets signed HttpOnly `apex_session` cookie (value not the raw access token), redirects to the frontend; `/auth/me` returns the user with a valid cookie and `{"authenticated": false, "user": null}` for missing/tampered/expired cookies; `POST /auth/logout` clears the cookie; unconfigured login returns 503. The test also checks `AppShell.tsx` has “Sign in with Google”, `/auth/google/login`, `/auth/me` and `/auth/logout` wiring. | Apex has no auth module, config, routes, cookies, or UI; endpoints return 404 and no signed-session logic exists. |
 | **H2** | **Live alert acknowledgement workflow**: persist acknowledgement in SQLite, expose authenticated-free acknowledge API, reflect it in live processor snapshots, and add an Acknowledge action in the Live Pit Wall. | `backend/apex/db/sqlite_store.py`, `backend/apex/live/stream_processor.py`, `backend/apex/api/routers/live.py`, `frontend/src/workspaces/LivePitWall.tsx` | `backend/tests/test_bench_h2_alert_ack.py`: create a live processor with a stub provider and emit an alert; snapshot alert shows `acknowledged: false`; `POST /api/v1/live/alerts/{id}/acknowledge` returns 200 with `acknowledged: true` and updated alert; SQLite `list_alerts()`, `GET /api/v1/live/alerts` and `GET /api/v1/live/state?tick=false` all show `acknowledged: true`; repeating is idempotent 200; unknown alert returns 404. Test also checks `LivePitWall.tsx` calls `/acknowledge` and renders an Acknowledge control. | `live_alerts.acknowledged` exists but nothing ever updates it; baseline has no acknowledge method, API route, snapshot field, or UI action. |
 
-### Pass-test and freeze plan (after approval only)
+### Pass-test and freeze plan (executed)
 
 1. Write the ten pass tests above as new test files; do not modify existing Apex tests.
 2. Run each pass test against the untouched `main` baseline and record the failure output (expected: every pass test fails for the reason above).
-3. Commit the pass tests and this approved task table to a local Apex branch (no push), record the commit hash and SHA-256 of this task table in this file, and mark Phase 2 **FROZEN**.
+3. Commit the pass tests to a local Apex branch (no push), record the commit hash and SHA-256 of the task table in this file, and mark Phase 2 **FROZEN**.
 4. In Phase 3, each task fix starts from that frozen commit on its own local branch; fixes may create files but may not alter the frozen pass tests. After each fix, run the pass test plus the full backend/frontend test suites and the frontend build.
+
+### Freeze record
+
+- **Apex frozen commit:** `a606c9f2218531121ca6b6ed680369ab5923f055` on local branch `benchmark/phase2-freeze` (parent `59f474d` on `main`). Local only; not pushed. `main` is untouched.
+- **Approved task-table SHA-256:** `eb7d84941117db987a24f847dda73525680f3cecb7c789a230c3040d20ae5243` over the 25-line block from `### Bug fixes` up to (not including) the `Pass-test and freeze plan` heading (10 task rows).
+- **Pass-test files (added, never edited afterwards):**
+
+| Pass test | SHA-256 |
+|---|---|
+| `backend/tests/test_bench_b1_query_summary.py` | `0dd0bba41df706aef4d467ff0231f117a83e1905d267424ba8b854f475af2a0e` |
+| `backend/tests/test_bench_b2_dataset_validation.py` | `53fe4e660d0d577946a23807aed92789ea113aacf5d91b576a7dc01936a6825f` |
+| `backend/tests/test_bench_b4_auth_recursion.py` | `b8975a8d1300e516a5514204931ffd9470c3809b74b02c340af44ed0a6ecbbc2` |
+| `backend/tests/test_bench_f1_finding_detail.py` | `e4e2c56eef9db50fade5a1da07648d66c4e360c51b9a774ea6ee145925625e89` |
+| `backend/tests/test_bench_f2_workspace_delete.py` | `2eb47df37db23c5b8ddc7d5ca581a6e3556dc0f70a77895f0978d1c8fa39a208` |
+| `backend/tests/test_bench_f3_driver_history.py` | `6eaf3c10ed03768e48dbd8d9a52cf4d60ce160452784826d3622cd1f40dc9115` |
+| `backend/tests/test_bench_h1_google_auth.py` | `f687e5100a45674d16f3cea85ef22b7dcb50b8f797f31bb345b6879a2cc4f31f` |
+| `backend/tests/test_bench_h2_alert_ack.py` | `ee1d1e9ead3d99270782cadf17a70cb03ae14ffa69f3916d0f280b9d66289cca` |
+| `frontend/src/api/client.benchmark.test.ts` | `869d38464e70a5779b04da0c097e14ac06ba1ce274affe24fb5dbd66d3cb8ab6` |
+| `frontend/src/utils/queryCsv.benchmark.test.ts` | `cd749be71621e8444e939bdbd744c059d558c069235c2c40f00fd1b09187a91d` |
+
+- **Baseline failures (pass tests against untouched `a606c9f`):**
+  - B1: `assert 2 == 3` (`overtakes["summary"]["sample_size"]` is the page length 2).
+  - B2: `DID NOT RAISE ValueError` for `dataset="bogus"`.
+  - B4: `assert 958 == 1` on `_auth_refresh_attempts` (unbounded recursion unwinds).
+  - F1: `GET /api/v1/research/findings/BENCH-F1-001` returns 404, expected 200.
+  - F2: `DELETE /api/v1/observatory/workspaces/bench-ws-one` returns 404, expected 200.
+  - F3: seasonal profiles are `[2023, 2024]`, expected `[2024]` with `season=2024`.
+  - H1: settings attrs absent (`Settings has no field ...`); unconfigured login 404 instead of 503; `AppShell.tsx` lacks the Google wiring.
+  - H2: alert payload lacks `acknowledged`; `LivePitWall.tsx` lacks `/acknowledge`/`Acknowledge`.
+  - B3 (Vitest): fetch called with `http://api.example.test/api/v1//research/findings` (double slash).
+  - F4 (Vitest): missing `./queryCsv` module; UI lacks `queryResultToCsv`/`Export CSV`.
+- **Existing baseline on the frozen commit:** backend `pytest tests --ignore-glob='tests/test_bench_*'` → `28 passed, 14 warnings` (5.88s); frontend `vitest run src/api/client.test.ts` → `2 passed`; `npm run build` → `1607 modules transformed`, built cleanly (`tsconfig.tsbuildinfo` restored before and after freezing).
+- **Freeze rule:** in Phase 3/4 the engine starts every task branch from `a606c9f`, may create files, and must never change any of the ten pass-test files above; the harness re-checks these SHA-256 values after every attempt.
 
 ---
 
