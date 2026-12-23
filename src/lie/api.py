@@ -18,12 +18,13 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .artifacts import approve, verified_patch
 from .gateway import LocalGateway
 from .memory import MemoryStore
-from .model import FixtureModel
+from .model import FixtureModel, ModelError, OllamaModel
 from .research import ResearchStore
 from .retrieval import search
 from .runtime import Runtime, TestRunner
 from .sandbox import DockerSandbox, redact_output
 from .store import Journal
+from .study import run_study
 from .workspace import CODE_TYPES, read_source
 
 TERMINAL = {"failed", "cancelled", "awaiting_approval", "complete"}
@@ -49,6 +50,11 @@ class StartRequest(ModelChoice):
     repository: str = Field(default=".", min_length=1, max_length=2048)
     goal: str = Field(min_length=1, max_length=4096)
     attempts: int = Field(default=5, ge=1, le=5)
+
+
+class StudyRequest(BaseModel):
+    repository: str = Field(default=".", min_length=1, max_length=2048)
+    goal: str = Field(min_length=1, max_length=4096)
 
 
 class NoteRequest(BaseModel):
@@ -144,6 +150,21 @@ def create_app(
     def config():
         return {"workspace": str(workspace), "max_parallel_runs": 1}
 
+    study_lock = asyncio.Lock()
+
+    @app.post("/api/v1/study")
+    async def study(payload: StudyRequest):
+        if study_lock.locked():
+            raise HTTPException(409, "A repository study is already running")
+        async with study_lock:
+            try:
+                model = OllamaModel("qwen3:8b", timeout=180)
+                return await asyncio.to_thread(
+                    run_study, workspace, payload.repository, payload.goal, model
+                )
+            except ModelError as error:
+                raise HTTPException(502, redact_output(str(error))) from error
+
     @app.get("/api/v1/runs")
     def runs():
         return journal.recent_runs()
@@ -172,7 +193,12 @@ def create_app(
         checked_id(run_id)
         events = journal.history(run_id)
         error = worker_error if run_id == active_id else None
-        return {"id": run_id, "events": events, "worker_error": error, "reviews": journal.reviews(run_id)}
+        return {
+            "id": run_id,
+            "events": events,
+            "worker_error": error,
+            "reviews": journal.reviews(run_id),
+        }
 
     @app.get("/api/v1/runs/{run_id}/events")
     async def events(run_id: str):
@@ -242,7 +268,8 @@ def create_app(
         repository: str = ".",
     ):
         return [
-            asdict(hit) for hit in search(read_source(repo_path(repository), CODE_TYPES), query)
+            asdict(hit)
+            for hit in search(read_source(repo_path(repository), CODE_TYPES), query)
         ]
 
     @app.get("/api/v1/memory/{project}")

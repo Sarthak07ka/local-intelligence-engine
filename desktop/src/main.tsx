@@ -8,11 +8,11 @@ type RunDetail = {id: string; events: RunEvent[]; worker_error: string | null}
 type Hit = {path: string; start: number; end: number; text: string; symbol: string | null}
 type Note = {id: string; scope: string; content: string; provenance: string}
 type Source = {id: string; title: string; url: string | null; provenance: string}
-type View = 'Command Centre' | 'Code Intelligence' | 'Research Studio' | 'Memory'
+type View = 'Repository Study' | 'Command Centre' | 'Code Intelligence' | 'Research Studio' | 'Memory'
 
 const api = '/api/v1'
 const terminal = new Set(['failed', 'cancelled', 'awaiting_approval', 'complete', 'paused'])
-const views: View[] = ['Command Centre', 'Code Intelligence', 'Research Studio', 'Memory']
+const views: View[] = ['Repository Study', 'Command Centre', 'Code Intelligence', 'Research Studio', 'Memory']
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(api + path, {
@@ -37,6 +37,67 @@ function Section({title, aside, children}: {title: string; aside?: ReactNode; ch
     <header className="section-head"><h2>{title}</h2>{aside}</header>
     {children}
   </section>
+}
+
+type StudyResult = {
+  purpose: string; approach: string; findings: {observation: string; action: string; path: string; start: number}[];
+  verification: string[]; patch: string; omitted_edits: number; files_discovered: number; files_studied: number;
+  input_tokens: number | null; output_tokens: number | null;
+}
+
+function RepositoryStudy({report}: {report: (message: string) => void}) {
+  const [repository, setRepository] = useState('.')
+  const [goal, setGoal] = useState('')
+  const [result, setResult] = useState<StudyResult | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    report('')
+    setResult(null)
+    setBusy(true)
+    try {
+      setResult(await request<StudyResult>('/study', {
+        method: 'POST',
+        body: JSON.stringify({repository, goal}),
+      }))
+    } catch (error) {
+      report((error as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <div className="primary-column">
+    <Section title="Give it a repository and a goal">
+      <form className="stack" onSubmit={submit}>
+        <label>GitHub link or workspace path<input value={repository} onChange={event => setRepository(event.target.value)} required maxLength={2048} /></label>
+        <label>What should it do?<textarea value={goal} onChange={event => setGoal(event.target.value)} required maxLength={4096} placeholder="Explain what this app does, find issues, or propose how to add Google Sign-In." /></label>
+        <div className="actions"><button className="primary" disabled={busy}>{busy ? 'Studying repository…' : 'Run study'}</button></div>
+        {busy && <p className="muted" role="status">Selecting relevant source and analyzing it with local Ollama.</p>}
+      </form>
+    </Section>
+    {result && <>
+      <Section title="What the app does"><p>{result.purpose}</p></Section>
+      <Section title="Proposed solution"><p>{result.approach}</p>
+        {result.findings.map((finding, index) => <div key={index}>
+          <p><code>{finding.path}:{finding.start}</code></p>
+          <p>{finding.observation}</p><p>{finding.action}</p>
+        </div>)}
+      </Section>
+      <Section title="Verification">
+        <p>Static study. Tests were not run.</p>
+        <ul>{result.verification.map((step, index) => <li key={index}>{step}</li>)}</ul>
+        <p className="muted">Studied {result.files_studied} excerpts from {result.files_discovered} source and project files.
+          {result.input_tokens !== null && result.output_tokens !== null && <> Local model tokens {result.input_tokens} in, {result.output_tokens} out.</>}
+        </p>
+      </Section>
+      {(result.patch || result.omitted_edits > 0) && <Section title="Draft patch">
+        {result.patch && <pre className="diff">{result.patch}</pre>}
+        {result.omitted_edits > 0 && <p className="muted">{result.omitted_edits} proposed edits could not be matched to the current source.</p>}
+      </Section>}
+    </>}
+  </div>
 }
 
 function CommandCentre({report}: {report: (message: string) => void}) {
@@ -291,7 +352,7 @@ function ProjectLibrary({view, report}: {view: 'Memory' | 'Research Studio'; rep
 }
 
 function App() {
-  const [view, setView] = useState<View>('Command Centre')
+  const [view, setView] = useState<View>('Repository Study')
   const [workspace, setWorkspace] = useState('')
   const [error, setError] = useState('')
   useEffect(() => {
@@ -301,13 +362,14 @@ function App() {
     <aside className="navigation">
       <div className="brand"><span className="mark" aria-hidden="true">◈</span><span>Local Intelligence<br />Engine</span></div>
       <nav aria-label="Workspace sections">{views.map((name, index) => <button key={name} aria-current={view === name ? 'page' : undefined} onClick={() => {setView(name); setError('')}}>
-        <span className="nav-icon" aria-hidden="true">{['⌘', '⌗', '≋', '≡'][index]}</span>{name}
+        <span className="nav-icon" aria-hidden="true">{['◈', '⌘', '⌗', '≋', '≡'][index]}</span>{name}
       </button>)}</nav>
       <div className="workspace"><span>Workspace</span><code title={workspace}>{workspace || 'Connecting…'}</code></div>
     </aside>
     <main>
       <header className="page-head"><h1>{view}</h1>{workspace && <Status state="local" />}</header>
       {error && <p className="alert" role="alert">{error}</p>}
+      {view === 'Repository Study' && <RepositoryStudy report={setError} />}
       {view === 'Command Centre' && <CommandCentre report={setError} />}
       {view === 'Code Intelligence' && <CodeIntelligence report={setError} />}
       {(view === 'Memory' || view === 'Research Studio') && <ProjectLibrary key={view} view={view} report={setError} />}

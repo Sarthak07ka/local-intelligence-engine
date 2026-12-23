@@ -416,13 +416,22 @@ class OllamaModel:
         except (OSError, http.client.HTTPException) as exc:
             raise ModelError(f"Ollama request failed: {exc}") from exc
 
-    def generate_structured(self, prompt: str, schema: dict) -> bytes:
+    def generate_structured(
+        self,
+        prompt: str,
+        schema: dict,
+        *,
+        options: dict | None = None,
+        think: bool | None = None,
+    ) -> bytes:
         return self._post_json(
             {
                 "model": self.model,
                 "prompt": prompt,
                 "stream": False,
                 "format": schema,
+                **({"options": options} if options is not None else {}),
+                **({"think": think} if think is not None else {}),
             }
         )
 

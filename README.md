@@ -78,3 +78,7 @@ lie mcp fixtures/calculator
 Use `research import` for local UTF-8 sources. On a Python installation with a missing CA bundle, configure `SSL_CERT_FILE` to a trusted system CA bundle before fetching. MCP exposes only repository search over stdio and is normally launched by an MCP client.
 
 For hosted provider setup, see [Model providers](docs/providers.md). See [SECURITY.md](SECURITY.md), [PROGRESS.md](PROGRESS.md), and [HANDOFF.md](HANDOFF.md) for limitations, verification and remaining milestones.
+
+### Study a repository from a goal
+
+Open **Repository Study**, paste a public GitHub repository link or leave the path as `.` to study the current workspace, and enter a goal. The current local configuration uses the installed Ollama model `qwen3:8b`. One bounded request summarizes the application, identifies source-backed observations, and proposes a solution. A draft appears when its edits can be matched to the excerpts and validated together. Static study does not execute tests or apply edits. For private repositories, start the web server with a local checkout as its workspace.
