@@ -4,10 +4,12 @@ import asyncio
 import json
 import re
 import uuid
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -25,6 +27,7 @@ from .runtime import Runtime, TestRunner
 from .sandbox import DockerSandbox, redact_output
 from .store import Journal
 from .study import run_study
+from .study_cache import StudyCache
 from .workspace import CODE_TYPES, read_source
 
 TERMINAL = {"failed", "cancelled", "awaiting_approval", "complete"}
@@ -69,6 +72,7 @@ def create_app(
     *,
     ui: Path | None = None,
     sandbox: TestRunner | None = None,
+    study_model_factory: Callable[[], Any] | None = None,
 ) -> FastAPI:
     workspace = workspace.resolve(strict=True)
     state = state.resolve()
@@ -78,16 +82,27 @@ def create_app(
     journal = Journal(state / "runs.sqlite")
     notes = MemoryStore(state / "memory.sqlite")
     research = ResearchStore(state / "research.sqlite")
+    study_cache = StudyCache(state / "study_cache.sqlite")
     sandbox = sandbox or DockerSandbox()
     worker: asyncio.Task | None = None
     active_id: str | None = None
     worker_error: str | None = None
+    study_busy = False
+    study_jobs: dict[str, dict[str, Any]] = {}
+    study_tasks: set[asyncio.Task] = set()
+
+    def build_study_model():
+        if study_model_factory is not None:
+            return study_model_factory()
+        return OllamaModel("qwen3:8b", timeout=180)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         yield
         if worker is not None:
             await worker
+        if study_tasks:
+            await asyncio.gather(*list(study_tasks), return_exceptions=True)
 
     app = FastAPI(
         title="Local Intelligence Engine",
@@ -150,20 +165,110 @@ def create_app(
     def config():
         return {"workspace": str(workspace), "max_parallel_runs": 1}
 
-    study_lock = asyncio.Lock()
+    def prune_study_jobs() -> None:
+        excess = len(study_jobs) - 19
+        if excess <= 0:
+            return
+        removable = [
+            job_id
+            for job_id, job in study_jobs.items()
+            if job["state"] != "running"
+        ][:excess]
+        for job_id in removable:
+            study_jobs.pop(job_id, None)
 
     @app.post("/api/v1/study")
     async def study(payload: StudyRequest):
-        if study_lock.locked():
+        nonlocal study_busy
+        if study_busy:
             raise HTTPException(409, "A repository study is already running")
-        async with study_lock:
+        study_busy = True
+        try:
+            return await asyncio.to_thread(
+                run_study,
+                workspace,
+                payload.repository,
+                payload.goal,
+                build_study_model(),
+                study_cache,
+            )
+        except ModelError as error:
+            raise HTTPException(502, redact_output(str(error))) from error
+        finally:
+            study_busy = False
+
+    @app.post("/api/v1/study/jobs", status_code=202)
+    async def start_study_job(payload: StudyRequest):
+        nonlocal study_busy
+        if study_busy:
+            raise HTTPException(409, "A repository study is already running")
+        study_busy = True
+        job_id = uuid.uuid4().hex
+        job: dict[str, Any] = {
+            "id": job_id,
+            "state": "running",
+            "progress": {
+                "stage": "starting",
+                "message": "Preparing the repository study",
+            },
+            "result": None,
+            "error": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        prune_study_jobs()
+        study_jobs[job_id] = job
+
+        def on_progress(event: dict[str, Any]) -> None:
+            if job["state"] == "running":
+                job["progress"] = event
+
+        async def run_job() -> None:
+            nonlocal study_busy
             try:
-                model = OllamaModel("qwen3:8b", timeout=180)
-                return await asyncio.to_thread(
-                    run_study, workspace, payload.repository, payload.goal, model
+                result = await asyncio.to_thread(
+                    run_study,
+                    workspace,
+                    payload.repository,
+                    payload.goal,
+                    build_study_model(),
+                    study_cache,
+                    on_progress,
                 )
-            except ModelError as error:
-                raise HTTPException(502, redact_output(str(error))) from error
+            except (OSError, ValueError, ModelError) as error:
+                job["error"] = redact_output(str(error))[:600] or "Study failed"
+                job["progress"] = {"stage": "failed", "message": "Study failed"}
+                job["state"] = "failed"
+            except Exception as error:
+                job["error"] = (
+                    "Study failed unexpectedly: " + redact_output(str(error))
+                )[:600]
+                job["progress"] = {"stage": "failed", "message": "Study failed"}
+                job["state"] = "failed"
+            else:
+                job["result"] = result
+                job["progress"] = {"stage": "complete", "message": "Study complete"}
+                job["state"] = "complete"
+            finally:
+                study_busy = False
+
+        task = asyncio.create_task(run_job())
+        study_tasks.add(task)
+        task.add_done_callback(study_tasks.discard)
+        return {"id": job_id, "state": "running"}
+
+    @app.get("/api/v1/study/jobs/{job_id}")
+    def study_job(job_id: str):
+        if not re.fullmatch(r"[a-f0-9]{32}", job_id) or job_id not in study_jobs:
+            raise HTTPException(404, "Unknown study job")
+        job = study_jobs[job_id]
+        return {
+            "id": job["id"],
+            "state": job["state"],
+            "progress": job["progress"],
+            "result": job["result"],
+            "error": job["error"],
+            "created_at": job["created_at"],
+        }
 
     @app.get("/api/v1/runs")
     def runs():

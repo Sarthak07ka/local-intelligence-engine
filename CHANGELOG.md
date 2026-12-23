@@ -8,3 +8,4 @@
 - Add checkpoint replay, cooperative pause/cancellation, AST and SQLite search, project notes, cited research, and guarded hosted model adapters.
 - Add bounded repair graphs, a React workspace backed by a loopback API, and read-only MCP repository search.
 - Add independent Git checkout duplication for parallel agent apps.
+- Rework Repository Study into a static whole-repository map with content-cached per-module summaries, summary-guided full-file reads, explicit read/skipped reports, live job progress, and draft patches grounded in complete files.
