@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
+from .fetch import fetch_document
 from .research import CLAIM_KINDS, ResearchStore
 
 
@@ -16,6 +17,8 @@ def register(commands) -> None:
     source.add_argument("--title", required=True)
     source.add_argument("--provenance", required=True)
     source.add_argument("--url")
+    fetch = actions.add_parser("fetch")
+    fetch.add_argument("url")
     evidence = actions.add_parser("evidence")
     evidence.add_argument("source")
     evidence.add_argument("start", type=int)
@@ -43,6 +46,15 @@ def run(args: argparse.Namespace) -> None:
                 raise ValueError("Research input exceeds one MiB")
             item = store.import_source(
                 project, args.title, data.decode(), args.provenance, url=args.url
+            ).to_dict()
+        case "fetch":
+            document = fetch_document(args.url)
+            item = store.import_source(
+                project,
+                document.title,
+                document.text,
+                "Direct HTTPS retrieval",
+                url=document.url,
             ).to_dict()
         case "evidence":
             item = store.add_evidence(
