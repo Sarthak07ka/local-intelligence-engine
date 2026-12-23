@@ -139,7 +139,11 @@ def snapshot_tree_digest(root: Path) -> str:
                 digest.update(f"missing:{relative}\n".encode())
                 continue
             if stat.S_ISLNK(info.st_mode):
-                digest.update(f"link:{relative}:{os.readlink(candidate)}\n".encode())
+                try:
+                    target = os.readlink(candidate)
+                except OSError:
+                    target = "?"
+                digest.update(f"link:{relative}:{target}\n".encode())
             elif stat.S_ISREG(info.st_mode):
                 file_hash = hashlib.sha256()
                 try:

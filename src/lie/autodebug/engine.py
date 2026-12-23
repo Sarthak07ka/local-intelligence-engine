@@ -484,10 +484,6 @@ def validate_proof_outcome(
     if _proof_skipped(analysis, proof_path, test_content):
         return False, "proof_skipped"
     if result.returncode == 0:
-        if goal_mode and _goal_missing_feature_failure(
-            output, _proof_failure_detected(analysis, output, proof_path, test_content)
-        ):
-            return True, "failed_as_expected"
         return False, "proof_passed"
     if analysis.syntax_or_import_error:
         if goal_mode and _goal_missing_feature_failure(
@@ -542,6 +538,15 @@ def validate_fix_outcome(
     ]
     if baseline_skipped:
         return False, "baseline_test_skipped"
+    if baseline.passed_tests and analysis.passed_tests:
+        observed = (
+            set(analysis.passed_tests)
+            | set(analysis.failed_ids)
+            | set(analysis.skipped_tests)
+        )
+        dropped = [item for item in baseline.passed_tests if item not in observed]
+        if dropped:
+            return False, "new_failures"
     baseline_ids = set(baseline.failed_ids)
     unexpected = [item for item in analysis.failed_ids if item not in baseline_ids]
     if unexpected:
@@ -554,13 +559,31 @@ def validate_fix_outcome(
         return False, "tests_failed"
     if not _has_explicit_proof_pass(analysis, proof_path, test_content):
         return False, "proof_not_passed"
+    if not analysis.passed_tests and baseline.passed_count is not None:
+        total_before = (
+            (baseline.passed_count or 0)
+            + (baseline.failed_count or 0)
+            + (baseline.error_count or 0)
+            + (baseline.skipped_count or 0)
+        )
+        total_after = (
+            (analysis.passed_count or 0)
+            + (analysis.failed_count or 0)
+            + (analysis.error_count or 0)
+            + (analysis.skipped_count or 0)
+        )
+        if total_after <= total_before:
+            return False, "proof_not_passed"
     if baseline_ids:
         # Preserved baseline failures are fine, but a failure must not silently
-        # grow or turn into an error at the same id.
+        # grow or change category (failure <-> error) at the same id.
         if len(analysis.failed_ids) > len(baseline_ids):
             return False, "new_failures"
         baseline_errors = set(baseline.error_tests)
         if any(item in baseline_errors for item in analysis.failed_tests):
+            return False, "new_failures"
+        baseline_failures = set(baseline.failed_tests)
+        if any(item in baseline_failures for item in analysis.error_tests):
             return False, "new_failures"
     elif not baseline_passed and result.returncode != 0:
         return False, "tests_failed"
@@ -1001,7 +1024,12 @@ class AutoDebugEngine:
             self._run["baseline"] = {"ran": False, "reason": budget}
             return
 
-        if not self._original_test_hashes:
+        helper_only_names = {"conftest.py", "spec_helper.rb", "rails_helper.rb", "__init__.py"}
+        has_real_test_files = any(
+            PurePosixPath(path).name.casefold() not in helper_only_names
+            for path in self._original_test_hashes
+        )
+        if not has_real_test_files:
             try:
                 self._bootstrap_baseline_tests(repo, adapter)
             except SandboxUnavailable as error:
@@ -1220,7 +1248,7 @@ class AutoDebugEngine:
                 continue
             try:
                 result, analysis = self._run_suite("baseline_tests", attempt=attempt)
-            except (SandboxUnavailable, SandboxError):
+            except BaseException:
                 gitops.reset_clean(repo, "HEAD")
                 raise
             valid, reason = _validate_baseline_tests_outcome(result, analysis)
@@ -3191,6 +3219,11 @@ class AutoDebugEngine:
         assert self._run_dir is not None
         if self._repo is not None:
             try:
+                if self._run.get("status") in {"interrupted", "couldnt_check"}:
+                    try:
+                        gitops.reset_clean(self._repo, "HEAD")
+                    except RuntimeError:
+                        pass
                 if gitops.current_branch(self._repo) != "main":
                     gitops.switch(self._repo, "main")
                 if self._run.get("status") not in {"couldnt_check", "untested"}:

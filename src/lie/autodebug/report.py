@@ -139,7 +139,25 @@ def build_report(run: dict[str, Any]) -> str:
                 if failed_ids:
                     lines.append(f"  - Failing test IDs: {', '.join(str(x) for x in failed_ids[:5])}")
             if item.get("status") == "fixed":
-                lines.append("  - Verification after fix: full test suite passed with no new failures.")
+                passed_fix = next(
+                    (
+                        att
+                        for att in reversed(item.get("fix_attempts") or [])
+                        if att.get("status") == "passed"
+                    ),
+                    None,
+                )
+                fix_res = (passed_fix or {}).get("result") or {}
+                fix_code = fix_res.get("returncode")
+                if fix_code is not None and int(fix_code) != 0:
+                    lines.append(
+                        f"  - Verification after fix: proof test passed with no new failures "
+                        f"(preserved existing baseline failure(s); exit {fix_code})."
+                    )
+                else:
+                    lines.append(
+                        "  - Verification after fix: full test suite passed with no new failures."
+                    )
             elif item.get("fix_attempts"):
                 lines.append("  - No attempted fix passed verification; the proof test and full suite did not pass after any fix attempt.")
             else:

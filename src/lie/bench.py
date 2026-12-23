@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import selectors
+import stat
 import subprocess
 import tempfile
 import time
@@ -326,6 +328,8 @@ class ApexSandbox:
             or "//" in image
         ):
             raise ValueError("Unsupported Docker image name")
+        if not math.isfinite(verify_timeout) or verify_timeout <= 0:
+            raise ValueError("Sandbox verify_timeout must be a positive finite number")
         self.image = image
         self.verify_timeout = verify_timeout
         self.output_limit = output_limit
@@ -674,17 +678,43 @@ def verify_repository_frozen(repo: Path) -> None:
             )
 
 
+def _ensure_no_symlink_components(root: Path, relative: str) -> Path:
+    """Resolve target safely and reject any symlink in parent or leaf components."""
+    base = root.resolve()
+    current = base
+    parts = PurePosixPath(relative).parts
+    for part in parts:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError(f"Symlink path is forbidden: {relative}")
+    if not current.resolve(strict=False).is_relative_to(base):
+        raise ValueError(f"Path escapes repository root: {relative}")
+    return current
+
+
 def _read_existing_text(root: Path, relative: str) -> str:
-    path = root / relative
+    path = _ensure_no_symlink_components(root, relative)
     try:
-        info = os.lstat(path)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
         raise ValueError(f"File does not exist: {relative}") from None
-    if not os.path.isfile(path) or os.path.islink(path):
-        raise ValueError(f"Not a regular file: {relative}")
-    if info.st_size > MAX_FILE_BYTES:
-        raise ValueError(f"File exceeds size limit: {relative}")
-    raw = path.read_bytes()
+    except OSError:
+        raise ValueError(f"Not a regular file: {relative}") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Not a regular file: {relative}")
+        if info.st_size > MAX_FILE_BYTES:
+            raise ValueError(f"File exceeds size limit: {relative}")
+        raw = os.read(fd, MAX_FILE_BYTES + 1)
+        if len(raw) > MAX_FILE_BYTES:
+            raise ValueError(f"File exceeds size limit: {relative}")
+    finally:
+        os.close(fd)
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -706,7 +736,7 @@ def _reject_protected_path(relative: str) -> None:
         "data",
         "registry",
     }
-    if any(part in blocked_dirs for part in parts):
+    if any(part.casefold() in blocked_dirs for part in parts):
         raise ValueError(f"Edits to dependency, build, data, or hidden paths are forbidden: {relative}")
     if any(part.startswith(".") for part in parts):
         raise ValueError(f"Edits to hidden paths are forbidden: {relative}")
@@ -772,7 +802,7 @@ def _whitespace_tolerant_replace(
             actual_indent = prefix
             start = line_start
         if trailing_newline:
-            ending = re.match(r"(?:[ \t]*\r?\n|\Z)", existing[end:])
+            ending = re.match(r"[ \t]*(?:\r?\n|\Z)", existing[end:])
             if not ending:
                 continue
             end += ending.end()
@@ -888,15 +918,28 @@ def apply_edits(root: Path, edits: list[BenchEdit]) -> list[str]:
     written: list[tuple[Path, bytes | None]] = []
     try:
         for relative in changed:
-            target = root / relative
+            target = _ensure_no_symlink_components(root, relative)
             original_bytes = (
                 originals[relative].encode("utf-8")
                 if originals[relative] is not None
                 else None
             )
             target.parent.mkdir(parents=True, exist_ok=True)
+            _ensure_no_symlink_components(root, relative)
             written.append((target, original_bytes))
-            target.write_bytes(working[relative].encode("utf-8"))
+            fd = os.open(
+                target,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                0o644,
+            )
+            try:
+                payload = working[relative].encode("utf-8")
+                with os.fdopen(fd, "wb") as stream:
+                    fd = -1
+                    stream.write(payload)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
     except OSError:
         for target, original_bytes in reversed(written):
             try:
@@ -969,7 +1012,8 @@ def commit_worktree(worktree: Path, message: str) -> str:
     check_protected_tests(worktree)
     _git(worktree, "add", "-A")
     # Never allow test files into the commit.
-    staged = _git(worktree, "diff", "--cached", "--name-only").stdout.splitlines()
+    staged_raw = _git(worktree, "diff", "--cached", "--name-only", "--no-renames", "-z").stdout
+    staged = [name for name in staged_raw.split("\0") if name]
     for name in staged:
         if name in PROTECTED_TESTS or is_test_path(name):
             _git(worktree, "reset", "-q")

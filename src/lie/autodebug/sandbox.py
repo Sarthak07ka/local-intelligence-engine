@@ -8,6 +8,7 @@ dependency installation. Images are never pulled (``--pull=never``).
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import selectors
@@ -20,7 +21,11 @@ from pathlib import Path
 
 from ..sandbox import docker_host, redact_output
 from .adapters.base import Adapter
-from .project_config import ProjectConfigError, validate_image_name
+from .project_config import (
+    ProjectConfigError,
+    is_protected_env_name,
+    validate_image_name,
+)
 
 DEFAULT_TEST_TIMEOUT = 120.0
 DEFAULT_OUTPUT_LIMIT = 4 * 1024 * 1024
@@ -79,8 +84,8 @@ class AutoDebugSandbox:
             self.image = validate_image_name(image)
         except ProjectConfigError as error:
             raise ValueError("Unsupported Docker image name") from error
-        if timeout <= 0:
-            raise ValueError("Sandbox timeout must be positive")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Sandbox timeout must be positive and finite")
         self.timeout = float(timeout)
         self.output_limit = output_limit
         self.allow_install = allow_install
@@ -126,11 +131,14 @@ class AutoDebugSandbox:
         for key, value in environment.items():
             if not isinstance(key, str) or not _ENV_KEY_RE.fullmatch(key):
                 raise SandboxError(f"Unsupported environment variable name: {key!r}")
+            if is_protected_env_name(key):
+                raise SandboxError(f"Protected environment variable override rejected: {key}")
             if not isinstance(value, str) or len(value) > MAX_ENV_VALUE_CHARS:
                 raise SandboxError(f"Unsupported environment value for {key}")
             if any(char in value for char in ("\x00", "\n", "\r")):
                 raise SandboxError(f"Unsupported environment value for {key}")
             base_env[key] = value
+        base_env["PYTHONDONTWRITEBYTECODE"] = "1"
         return base_env
 
     def _run(
@@ -256,7 +264,6 @@ class AutoDebugSandbox:
                             )
                 remaining = max(0.1, deadline - time.monotonic())
                 code = process.wait(timeout=remaining)
-                finished = True
                 elapsed = time.monotonic() - start
                 log = redact_output(output.decode("utf-8", errors="replace"))
                 if code == 125:
@@ -275,6 +282,7 @@ class AutoDebugSandbox:
                         f"Docker execution failed (exit {code}). Check the daemon and local image. "
                         + log.strip()[-1200:]
                     )
+                finished = True
                 timed_out = code == 124 or (code == 137 and elapsed >= self.timeout)
                 return SandboxResult(
                     returncode=code,
@@ -295,7 +303,7 @@ class AutoDebugSandbox:
                     process.kill()
                     process.wait()
                     failed_cleanup = True
-                if process is not None and failed_cleanup and not finished:
+                if process is not None and (failed_cleanup or not finished):
                     try:
                         subprocess.run(
                             [

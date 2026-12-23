@@ -1276,7 +1276,9 @@ def test_apply_edits_rejects_config_files_for_all_actions(tmp_path, path):
 
 
 def test_apply_edits_restores_partially_written_file_on_oserror(tmp_path, monkeypatch):
-    from pathlib import Path
+    import os
+
+    from lie import bench
 
     write_files(
         tmp_path,
@@ -1285,20 +1287,32 @@ def test_apply_edits_restores_partially_written_file_on_oserror(tmp_path, monkey
             "backend/apex/two.py": "beta = 1\n",
         },
     )
-    real_write_bytes = Path.write_bytes
+    real_fdopen = os.fdopen
     failed_once = False
-    calls = 0
 
-    def partial_fail(self, data):
-        nonlocal failed_once, calls
-        calls += 1
-        if self.name == "two.py" and not failed_once:
-            failed_once = True
-            real_write_bytes(self, data[:3])
-            raise OSError("disk full mid-write")
-        return real_write_bytes(self, data)
+    class PartialStream:
+        def __init__(self, stream):
+            self._stream = stream
 
-    monkeypatch.setattr(Path, "write_bytes", partial_fail)
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return self._stream.__exit__(*args)
+
+        def write(self, data):
+            nonlocal failed_once
+            if not failed_once and data == b"beta = 2\n":
+                failed_once = True
+                self._stream.write(data[:3])
+                self._stream.flush()
+                raise OSError("disk full mid-write")
+            return self._stream.write(data)
+
+    def fake_fdopen(fd, mode="r", *args, **kwargs):
+        return PartialStream(real_fdopen(fd, mode, *args, **kwargs))
+
+    monkeypatch.setattr(bench.os, "fdopen", fake_fdopen)
     with pytest.raises(OSError, match="disk full mid-write"):
         apply_edits(
             tmp_path,
@@ -1308,7 +1322,6 @@ def test_apply_edits_restores_partially_written_file_on_oserror(tmp_path, monkey
             ],
         )
     assert failed_once
-    assert calls == 4
     assert (tmp_path / "backend/apex/one.py").read_text() == "alpha = 1\n"
     assert (tmp_path / "backend/apex/two.py").read_text() == "beta = 1\n"
 
@@ -1428,3 +1441,62 @@ def test_apex_sandbox_cleanup_passes_config_and_runs_before_tempdir_exit(tmp_pat
         bench.ApexSandbox()._run(tmp_path, ["verify", "backend", "test_x.py"], 1.0)
     assert len(seen_rm) == 1
     assert "--config" in seen_rm[0]
+
+
+def test_apply_edits_rejects_parent_symlink_and_case_bypass(tmp_path):
+    from lie import bench
+    from lie.bench_context import is_test_path
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.py").write_text("original\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    (repo / "backend" / "apex").mkdir(parents=True)
+    (repo / "backend" / "apex" / "linkdir").symlink_to(outside)
+
+    with pytest.raises(ValueError, match="Symlink path is forbidden"):
+        apply_edits(
+            repo,
+            [BenchEdit(path="backend/apex/linkdir/secret.py", action="overwrite", old="", new="bad\n")],
+        )
+    assert (outside / "secret.py").read_text(encoding="utf-8") == "original\n"
+
+    # Case-insensitive blocked_dirs and test dirs
+    with pytest.raises(ValueError, match="forbidden"):
+        apply_edits(
+            repo,
+            [BenchEdit(path="backend/apex/Data/store.py", action="create", old="", new="x = 1\n")],
+        )
+    assert is_test_path("backend/apex/Tests/check.py") is True
+    assert is_test_path("frontend/src/App.TEST.TS") is True
+
+    # Trailing spaces at EOF
+    replaced, count = bench._whitespace_tolerant_replace("x = 1   ", "x = 1\n", "x = 2\n")
+    assert (replaced, count) == ("x = 2\n", 1)
+
+    # Non-finite timeout rejected
+    for bad_timeout in (float("inf"), float("nan"), 0.0, -1.0):
+        with pytest.raises(ValueError, match="positive finite"):
+            bench.ApexSandbox(verify_timeout=bad_timeout)
+
+
+def test_commit_worktree_blocks_rename_from_outside_allowlist(tmp_path, monkeypatch):
+    import subprocess
+
+    from lie import bench
+
+    repo = tmp_path / "repo"
+    (repo / "backend" / "apex").mkdir(parents=True)
+    (repo / "backend" / "requirements.txt").write_text("pytest\n", encoding="utf-8")
+    (repo / "backend" / "apex" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+    # Move file from outside allowlist into backend/apex/
+    (repo / "backend" / "requirements.txt").rename(repo / "backend" / "apex" / "requirements.txt")
+    monkeypatch.setattr(bench, "check_protected_tests", lambda *args: None)
+    with pytest.raises(ValueError, match="outside backend/apex/ or frontend/src/"):
+        bench.commit_worktree(repo, "bad rename")

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -40,8 +41,41 @@ ALLOWED_CONFIG_KEYS = {
 COMMAND_KEYS = ("install_commands", "build_commands", "test_commands")
 _IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@+-]{0,511}$")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_SUFFIX_RE = re.compile(r"^\.[A-Za-z0-9][A-Za-z0-9_+.-]*$")
+_SUFFIX_RE = re.compile(r"^\.[A-Za-z0-9][A-Za-z0-9_+-]*$")
 _BAD_TEXT = ("\x00", "\n", "\r")
+PROTECTED_ENV_NAMES = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "IFS",
+        "ENV",
+        "BASH_ENV",
+        "SHELL",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "PYTHONUSERBASE",
+        "NODE_OPTIONS",
+        "RUBYOPT",
+        "PERL5OPT",
+        "PERL5LIB",
+        "GIT_CONFIG",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_EXEC_PATH",
+        "GIT_SSH_COMMAND",
+    }
+)
+PROTECTED_ENV_PREFIXES = ("LD_", "DYLD_", "BASH_FUNC_")
+
+
+def is_protected_env_name(name: str) -> bool:
+    upper = name.upper()
+    return upper in PROTECTED_ENV_NAMES or upper.startswith(PROTECTED_ENV_PREFIXES)
 
 
 class ProjectConfigError(ValueError):
@@ -127,6 +161,10 @@ def validate_project_config(data: Any) -> dict[str, Any]:
         for key, value in environment.items():
             if not isinstance(key, str) or not _ENV_KEY_RE.fullmatch(key):
                 raise ProjectConfigError(f"invalid environment variable name: {key!r}")
+            if is_protected_env_name(key):
+                raise ProjectConfigError(
+                    f"environment.{key} overrides a protected runtime variable"
+                )
             if not isinstance(value, str):
                 raise ProjectConfigError(f"environment.{key} must be a string")
             if len(value) > MAX_ENV_VALUE_CHARS:
@@ -165,20 +203,38 @@ def load_project_config_file(path: str | os.PathLike[str]) -> dict[str, Any]:
     """Read and validate a local JSON project config override file."""
     candidate = Path(path).expanduser()
     try:
-        resolved = candidate.resolve(strict=True)
+        fd = os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError as error:
-        raise ProjectConfigError(f"Project config file not found: {path}") from error
-    if not resolved.is_file():
-        raise ProjectConfigError(f"Project config path is not a file: {path}")
+        if isinstance(error, FileNotFoundError):
+            raise ProjectConfigError(f"Project config file not found: {path}") from error
+        raise ProjectConfigError(
+            f"Project config file must be a regular non-symlink file: {path}"
+        ) from error
     try:
-        info = resolved.stat()
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ProjectConfigError(f"Project config path is not a regular file: {path}")
         if info.st_size > MAX_CONFIG_FILE_BYTES:
             raise ProjectConfigError(
                 f"Project config file exceeds {MAX_CONFIG_FILE_BYTES} bytes"
             )
-        raw = resolved.read_bytes()
+        chunks: list[bytes] = []
+        total = 0
+        while total <= MAX_CONFIG_FILE_BYTES:
+            chunk = os.read(fd, MAX_CONFIG_FILE_BYTES + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_CONFIG_FILE_BYTES:
+            raise ProjectConfigError(
+                f"Project config file exceeds {MAX_CONFIG_FILE_BYTES} bytes"
+            )
+        raw = b"".join(chunks)
     except OSError as error:
         raise ProjectConfigError(f"Could not read project config file: {error}") from error
+    finally:
+        os.close(fd)
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -257,7 +313,23 @@ class ConfiguredAdapter(Adapter):
         return self._inner.proof_test_path(root, index, slug)
 
     def proof_test_hint(self, root: Path, relative: str) -> str:
-        return self._inner.proof_test_hint(root, relative)
+        hint = self._inner.proof_test_hint(root, relative)
+        if self._test_commands is not None and self._inner.name == "generic":
+            commands = self.test_commands(root)
+            rendered = ", ".join(f"`{command}`" for command in commands) or "(none detected)"
+            return (
+                f"Write a complete NEW test file at `{relative}` using the project's existing "
+                "test framework and conventions (read any existing test files and build/test "
+                f"configuration shown in the context). The project test command(s) are {rendered}; "
+                "the new file must be discovered and executed by them. Use the language's normal "
+                "assertion facility so the test fails with an assertion failure on the current "
+                "code and passes once the change is made. Do not modify any existing file, test "
+                "or build configuration."
+            )
+        if self._test_commands is not None:
+            commands = ", ".join(f"`{command}`" for command in self.test_commands(root))
+            return f"{hint} Configured test command(s): {commands}."
+        return hint
 
     def is_source_path(self, relative: str) -> bool:
         if not self._source_suffixes_overridden:

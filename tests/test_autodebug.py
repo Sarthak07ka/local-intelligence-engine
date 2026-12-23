@@ -3582,14 +3582,13 @@ def test_sandbox_image_validation_commands_order_and_environment(tmp_path, monke
             no_install.run_tests(project, empty_adapter)
 
     # Container environment merging and validation, exercised without Docker.
-    merged = AutoDebugSandbox._container_environment(
-        {"CUSTOM_FLAG": "yes", "PATH": "/custom/bin"}
-    )
+    merged = AutoDebugSandbox._container_environment({"CUSTOM_FLAG": "yes"})
     assert merged["HOME"] == "/tmp"
     assert merged["CI"] == "1"
     assert merged["PYTHONUNBUFFERED"] == "1"
-    assert merged["PATH"] == "/custom/bin"
     assert merged["CUSTOM_FLAG"] == "yes"
+    with pytest.raises(SandboxError, match="Protected environment variable override rejected"):
+        AutoDebugSandbox._container_environment({"PATH": "/custom/bin"})
     for bad_key in ("1BAD", "BAD-KEY", "BAD KEY", 1):
         with pytest.raises(SandboxError, match="Unsupported environment variable name"):
             AutoDebugSandbox._container_environment({bad_key: "value"})
@@ -4077,14 +4076,24 @@ def test_autodebug_sandbox_negative_exit_and_oom_not_timeout(tmp_path, monkeypat
         def select(self, timeout):
             return [object()]
 
+    from types import SimpleNamespace
+
     reads = iter([b""])
+    rm_calls: list[list[str]] = []
     monkeypatch.setattr(ad_sandbox.selectors, "DefaultSelector", FakeSel)
     monkeypatch.setattr(ad_sandbox.os, "read", lambda fd, n: next(reads, b""))
     monkeypatch.setattr(ad_sandbox.subprocess, "Popen", make_fake_popen(-9))
+    monkeypatch.setattr(
+        ad_sandbox.subprocess,
+        "run",
+        lambda cmd, **kwargs: rm_calls.append(list(cmd)) or SimpleNamespace(returncode=0),
+    )
     with pytest.raises(ad_sandbox.SandboxError, match="exit -9"):
         ad_sandbox.AutoDebugSandbox("python:3.12-slim", timeout=30).run_tests(
             tmp_path, PythonAdapter()
         )
+    assert len(rm_calls) == 1
+    assert "rm" in rm_calls[0]
 
     reads = iter([b""])
     monkeypatch.setattr(ad_sandbox.subprocess, "Popen", make_fake_popen(137))
@@ -4093,3 +4102,159 @@ def test_autodebug_sandbox_negative_exit_and_oom_not_timeout(tmp_path, monkeypat
     )
     assert oom.returncode == 137
     assert oom.timed_out is False
+
+
+def test_breaker2_regressions_parsers_config_and_validation(tmp_path):
+    from lie.autodebug.adapters.cpp import CppAdapter
+    from lie.autodebug.adapters.generic import GenericAdapter
+    from lie.autodebug.adapters.java import JavaAdapter
+    from lie.autodebug.adapters.rust import RustAdapter
+    from lie.autodebug.engine import validate_fix_outcome, validate_proof_outcome
+    from lie.autodebug.project_config import (
+        ProjectConfigError,
+        apply_project_config,
+        load_project_config_file,
+        validate_project_config,
+    )
+    from lie.autodebug.report import build_report
+
+    # 1. GenericAdapter does not turn runtime errors into assertion failures
+    generic = GenericAdapter()
+    for text in (
+        "FAILED test_boom - RuntimeError: connection refused\n1 failed\n",
+        "--- FAIL: TestPanic (0.00s)\npanic: runtime error: invalid memory address\n",
+        "not ok 1 - handles request\n  Error: ECONNREFUSED\n",
+    ):
+        a = generic.read_errors(text, 1)
+        assert a.assertion_failure is False, text
+        assert a.assertion_failed_tests == (), text
+
+    # 2. GenericAdapter preserves assertion message containing "no such file or directory"
+    a_ok = generic.read_errors(
+        "FAILED test_missing_file - AssertionError: expected 'no such file or directory' got 'ok'\n1 failed\n",
+        1,
+    )
+    assert a_ok.assertion_failure is True
+    assert a_ok.syntax_or_import_error is False
+
+    # 3. GenericAdapter TAP skip & no-hyphen + 2-token ERROR guard
+    a_tap = generic.read_errors(
+        "not ok 1 - skipped_test # SKIP not supported\nnot ok 2 missing_hyphen\nok 3 passed_no_hyphen\nERROR connecting\n",
+        1,
+    )
+    assert a_tap.skipped_tests == ("skipped_test",)
+    assert a_tap.failed_tests == ("missing_hyphen",)
+    assert a_tap.passed_tests == ("passed_no_hyphen",)
+    assert a_tap.error_tests == ()
+
+    # 4. GenericAdapter phpunit OK cannot wipe later failures
+    a_php = generic.read_errors("OK (3 tests, 3 assertions)\nFAILED test_later - boom\n1 failed\n2 errors\n", 1)
+    assert a_php.failed_count == 1
+    assert a_php.error_count == 2
+
+    # 5. GenericAdapter is_test_path precision
+    assert generic.is_test_path("test.rb") is True
+    assert generic.is_test_path("spec_helper.rb") is True
+    assert generic.is_test_path("foo.spec.d.ts") is True
+    assert generic.is_test_path("foo.feature") is True
+    assert generic.is_test_path("src/latest.rb") is False
+    assert generic.is_test_path("src/apispec.rb") is False
+
+    # 6. GenericAdapter detection: t/ without Perl files != Perl; namespaced Rakefile
+    lua_repo = tmp_path / "lua"
+    (lua_repo / "t").mkdir(parents=True)
+    (lua_repo / "main.lua").write_text("print('hi')\n", encoding="utf-8")
+    (lua_repo / "t" / "notes.txt").write_text("notes\n", encoding="utf-8")
+    assert generic.build_system(lua_repo) != "Perl"
+    rb_repo = tmp_path / "rb"
+    rb_repo.mkdir()
+    (rb_repo / "Rakefile").write_text("namespace :ci do\n  task :test do\n  end\nend\n", encoding="utf-8")
+    assert generic.test_commands(rb_repo) == []
+
+    # 7. Rust stdout block attribution
+    rust_out = (
+        "test alpha ... FAILED\n"
+        "test beta ... FAILED\n\n"
+        "---- alpha stdout ----\n"
+        "thread 'alpha' panicked at src/lib.rs:3:5:\n"
+        "assertion `left == right` failed\n\n"
+        "---- beta stdout ----\n"
+        "thread 'beta' panicked at src/lib.rs:9:5:\n"
+        "boom\n\n"
+        "test result: FAILED. 0 passed; 2 failed; 0 ignored;\n"
+    )
+    a_rust = RustAdapter().read_errors(rust_out, 101)
+    assert a_rust.assertion_failed_tests == ("alpha",)
+
+    # 8. C++ GTest footer does not produce phantom ID '1'
+    cpp_out = (
+        "[  FAILED  ] Suite.One (1 ms)\n"
+        "[  FAILED  ] 1 test, listed below:\n"
+        "[  FAILED  ] Suite.One\n"
+    )
+    a_cpp = CppAdapter().read_errors(cpp_out, 1)
+    assert a_cpp.failed_tests == ("Suite.One",)
+
+    # 9. Java Surefire deduplicates class summary and Errors section
+    java_out = (
+        "[ERROR] ExampleTest.testIt -- Time elapsed: 0.01 s <<< ERROR!\n"
+        "java.lang.RuntimeException: boom\n"
+        "[ERROR] <<< ERROR! -- in ExampleTest\n"
+        "[ERROR] Errors:\n"
+        "[ERROR]   ExampleTest.testIt:12 Runtime boom\n"
+        "[INFO] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0\n"
+    )
+    a_java = JavaAdapter().read_errors(java_out, 1)
+    assert a_java.error_tests == ("ExampleTest.testIt",)
+    assert a_java.failed_tests == ()
+
+    # 10. project_config: protected env, compound suffix, symlink config, proof_test_hint
+    for bad_env in ("PATH", "HOME", "LD_PRELOAD", "ENV", "BASH_ENV", "IFS"):
+        with pytest.raises(ProjectConfigError, match="protected runtime variable"):
+            validate_project_config({"environment": {bad_env: "bad"}})
+    with pytest.raises(ProjectConfigError, match="single leading-dot suffix"):
+        validate_project_config({"source_suffixes": [".foo.bar"]})
+    real_cfg = tmp_path / "real.json"
+    real_cfg.write_text('{"framework": "custom"}', encoding="utf-8")
+    link_cfg = tmp_path / "link.json"
+    link_cfg.symlink_to(real_cfg)
+    with pytest.raises(ProjectConfigError, match="non-symlink"):
+        load_project_config_file(link_cfg)
+    eff, _ = apply_project_config(GenericAdapter(), lua_repo, {"test_commands": ["bundle exec rspec"]})
+    assert "bundle exec rspec" in eff.proof_test_hint(lua_repo, "spec/a_spec.rb")
+
+    # 11. engine validators: goal exit 0 rejected, dropped test rejected,
+    #     summary-only unchanged total rejected, assertion->error rejected
+    proof_path = "tests/autodebug_1_demo_test.py"
+    proof_code = "def test_demo():\n    assert False\n"
+    clean_base = RunAnalysis(0, (), (), 1, 0, 0, False, False, "1 passed", (), ("tests/test_old.py::test_old",), (), 0)
+    goal_zero = SandboxResult(0, "FAILED tests/autodebug_1_demo_test.py::test_demo - TypeError: missing\n", 0.1, False, ("pytest",), "img")
+    goal_analysis = RunAnalysis(0, (f"{proof_path}::test_demo",), (), 0, 1, 0, False, False, "fail", (), (), (), 0)
+    assert validate_proof_outcome(goal_zero, goal_analysis, clean_base, proof_path, proof_code, goal_zero.output, goal_mode=True) == (False, "proof_passed")
+
+    dropped_analysis = RunAnalysis(0, (), (), 1, 0, 0, False, False, "1 passed", (), (f"{proof_path}::test_demo",), (), 0)
+    ok_res = SandboxResult(0, "1 passed\n", 0.1, False, ("pytest",), "img")
+    assert validate_fix_outcome(ok_res, dropped_analysis, clean_base, True, proof_path, proof_code, "1 passed\n") == (False, "new_failures")
+
+    sum_base = RunAnalysis(0, (), (), 5, 0, 0, False, False, "Tests run: 5", (), (), (), 0)
+    sum_same = RunAnalysis(0, (), (), 5, 0, 0, False, False, "Tests run: 5", (), (), (), 0)
+    assert validate_fix_outcome(ok_res, sum_same, sum_base, True, proof_path, proof_code, "Tests run: 5") == (False, "proof_not_passed")
+
+    fail_base = RunAnalysis(1, ("tests/test_old.py::test_old",), (), 0, 1, 0, True, False, "1 failed", ("tests/test_old.py::test_old",), (), (), 0)
+    err_after = RunAnalysis(1, (), ("tests/test_old.py::test_old",), 1, 0, 1, False, False, "1 error", (), (f"{proof_path}::test_demo",), (), 0)
+    err_res = SandboxResult(1, "1 error\n", 0.1, False, ("pytest",), "img")
+    assert validate_fix_outcome(err_res, err_after, fail_base, False, proof_path, proof_code, "1 error\n") == (False, "new_failures")
+
+    # 12. report.py discloses preserved baseline failure exit code
+    run_obj = {
+        "run_id": "r", "status": "completed", "model": "m",
+        "source": "/repo", "source_kind": "local", "original_unchanged": True,
+        "summary": {"fixed": 1, "proven_unfixed": 0, "guesses": 0, "not_checked": 0},
+        "candidates": [{
+            "index": 1, "title": "bug", "status": "fixed",
+            "proof_test_path": proof_path, "branch": "b", "proof_commit": "abc",
+            "fix_attempts": [{"attempt": 1, "status": "passed", "result": {"returncode": 1}}],
+        }],
+    }
+    report = build_report(run_obj)
+    assert "preserved existing baseline failure(s); exit 1" in report

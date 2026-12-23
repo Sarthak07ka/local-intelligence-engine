@@ -99,7 +99,8 @@ SOURCE_SUFFIXES = {
     ".md",
 }
 TEST_NAME_RE = re.compile(
-    r"(^test_.*\.py$|^.*_test\.py$|^test\..*|\.test\.[cm]?[jt]sx?$|\.spec\.[cm]?[jt]sx?$)"
+    r"(^test_.*\.py$|^.*_test\.py$|^test\..*|\.test\.[cm]?[jt]sx?$|\.spec\.[cm]?[jt]sx?$)",
+    re.IGNORECASE,
 )
 
 _TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|\d+")
@@ -360,7 +361,7 @@ def safe_relpath(path: str) -> str:
 
 def is_test_path(path: str) -> bool:
     parts = PurePosixPath(path).parts
-    if any(part in {"tests", "__tests__", "test"} for part in parts[:-1]):
+    if any(part.casefold() in {"tests", "__tests__", "test"} for part in parts[:-1]):
         return True
     return bool(TEST_NAME_RE.search(parts[-1]))
 

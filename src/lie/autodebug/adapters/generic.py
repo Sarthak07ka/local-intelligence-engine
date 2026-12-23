@@ -176,41 +176,32 @@ BUILD_SCRIPT_CANDIDATES = (
     "build",
 )
 NOT_FOUND_RE = re.compile(r"(?m)(?:^|:\s)(?:[\w./-]+:\s*)?(?:command )?not found$")
-_ASSERTION_MARKERS = (
-    "assertion",
-    "assertionerror",
-    "assertionfailederror",
-    "assert",
-    "expected:",
-    "expected ",
-    "expected:",
-    "actual:",
-    "failure:",
-    "error:",
-    "fail",
-    "✖",
+_ASSERTION_RE = re.compile(
+    r"(?im)"
+    r"\b(?:assertionerror|assertionfailederror|assertion\s+failed|err_assertion|comparisonfailure|expectationnotmeterror)\b"
+    r"|\bassert(?:ion)?(?:_eq|_ne|_true|_false|_equal|_raises)?!\("
+    r"|\bexpected:\s*<|\bexpected\s+.*?\s+to\s+(?:be|equal|match|throw|contain)\b"
+    r"|^\s*(?:expected|actual):(?:\s|$)"
+    r"|^\s*assert\s+.+$"
 )
-_SYNTAX_MARKERS = (
-    "syntaxerror",
-    "syntax error",
-    "loaderror",
-    "cannot load such file",
-    "gem::loaderror",
-    "compilation error",
-    "compilation failed",
-    "compilation terminated",
-    "undefined reference",
-    "error ts",
-    "cmake error",
-    "build failure",
-    "build failed",
-    "failed to build",
-    "command not found",
-    "no such file or directory",
-    "fatal:",
-    "cannot find package",
-    "undefined:",
-    "error[e",
+_SYNTAX_PATTERNS = (
+    re.compile(r"(?im)^(?:SyntaxError|LoadError|Gem::LoadError)\b"),
+    re.compile(r"(?im)^(?:cannot load such file|compilation error|compilation failed|compilation terminated)"),
+    re.compile(r"(?im)^[^\n]*(?:\:\d+(?::\d+)?:\s*(?:fatal )?error:|undefined reference to\b|error ts\d+:|error\[e\d+\])"),
+    re.compile(r"(?im)^(?:cmake error|build failure|build failed|failed to build|cannot find package)\b"),
+    re.compile(r"(?im)^(?:sh|bash|zsh|make|env):\s*[^\n]*(?:command not found|no such file or directory)"),
+    re.compile(r"(?im)^fatal:\s+(?!.*assertion)"),
+)
+_TEST_ID_TOKEN_RE = re.compile(r"(?:^test|^Test|::|[.#/()_])")
+_TEST_FILE_RE = re.compile(
+    r"^(?:"
+    r"(?:test|tests|spec|specs|spec_helper|rails_helper)(?:\.[a-z0-9]+)+$"
+    r"|test_.+\.[a-z0-9]+(?:\.[a-z0-9]+)*$"
+    r"|.+[_.-](?:test|tests|spec|specs)(?:\.[a-z0-9]+)+$"
+    r"|.+[a-z0-9](?:Test|Tests|Spec|Specs)(?:\.[a-zA-Z0-9]+)+$"
+    r"|test_.+\.(?:t|feature)$"
+    r"|.+?\.(?:t|feature)$"
+    r")$"
 )
 
 
@@ -304,8 +295,7 @@ class GenericAdapter(Adapter):
             root / "spec", (".rb",)
         ) if (root / "spec").is_dir() else False
         if rake.is_file():
-            targets = set(re.findall(r"(?m)^\s*(?:task|namespace\s+:\w+\s+do).*?\btask\s+:(\w+)", text))
-            targets |= set(re.findall(r"(?m)^\s*task\s+:(\w+)", text))
+            targets = set(re.findall(r"(?m)^task\s+:(\w+)", text))
             if "test" in targets or tests_exist or "minitest" in text.lower() or "rake/testtask" in text:
                 return [], ["rake test"]
             if "spec" in targets or specs_exist or "rspec" in text.lower():
@@ -416,7 +406,10 @@ class GenericAdapter(Adapter):
             build, tests = self._composer_commands(root)
             if tests:
                 candidates.append(("Composer / PHP", build, tests))
-        if (root / "Makefile.PL").is_file() or (root / "t").is_dir():
+        has_perl = (root / "Makefile.PL").is_file() or (
+            (root / "t").is_dir() and _has_file_with_suffix(root / "t", (".t", ".pl", ".pm"))
+        ) or _has_file_with_suffix(root, (".pl", ".pm", ".t"))
+        if has_perl:
             build = ["perl Makefile.PL", "make"] if (root / "Makefile.PL").is_file() else []
             tests = ["prove -lr t"] if (root / "t").is_dir() else ["make test"]
             if tests == ["make test"] and not (root / "Makefile.PL").is_file():
@@ -505,18 +498,26 @@ class GenericAdapter(Adapter):
             stripped = line.strip()
             match = re.match(r"^(FAILED|ERROR)\s+(\S+)(?:\s+-\s+(.*))?$", stripped)
             if match:
-                kind = "fail" if match.group(1) == "FAILED" else "error"
-                add_event(index, kind, match.group(2), match.group(3) or "")
-                continue
+                token = match.group(2)
+                tail = match.group(3) or ""
+                if tail or _TEST_ID_TOKEN_RE.search(token):
+                    kind = "fail" if match.group(1) == "FAILED" else "error"
+                    add_event(index, kind, token, tail)
+                    continue
             match = re.match(r"^PASSED\s+(\S+)(?:\s+-\s+.*)?$", stripped)
-            if match:
+            if match and _TEST_ID_TOKEN_RE.search(match.group(1)):
                 add_event(index, "pass", match.group(1))
                 continue
-            match = re.match(r"^\s*not ok\s+\d+\s+-\s+(.+?)\s*$", line)
+            match = re.match(r"^\s*not ok\s+\d+\s*(?:-\s*)?(.+?)\s*$", line)
             if match:
-                add_event(index, "fail", match.group(1))
+                raw_name = match.group(1)
+                skip = re.search(r"\s+#\s*SKIP\b", raw_name, re.IGNORECASE)
+                if skip:
+                    add_event(index, "skip", raw_name[: skip.start()].strip())
+                else:
+                    add_event(index, "fail", raw_name)
                 continue
-            match = re.match(r"^\s*ok\s+\d+\s+-\s+(.+?)\s*$", line)
+            match = re.match(r"^\s*ok\s+\d+\s*(?:-\s*)?(.+?)\s*$", line)
             if match:
                 raw_name = match.group(1)
                 skip = re.search(r"\s+#\s*SKIP\b", raw_name, re.IGNORECASE)
@@ -567,16 +568,17 @@ class GenericAdapter(Adapter):
                 add_event(index, "pass", match.group(1))
                 continue
 
-        # Attribute assertion failures per failing test using its following block.
+        # Attribute assertion failures per failing test using its detail tail
+        # or body lines (excluding the failure header itself).
         for position, (index, kind, name, tail) in enumerate(events):
             if kind not in {"fail", "error"}:
                 continue
             end = events[position + 1][0] if position + 1 < len(events) else len(lines)
-            segment = "\n".join(lines[index:end]).lower()
-            if tail and any(marker in tail.lower() for marker in _ASSERTION_MARKERS):
+            body = "\n".join(lines[index + 1 : end])
+            if tail and _ASSERTION_RE.search(tail):
                 if name not in assertion_failed:
                     assertion_failed.append(name)
-            elif any(marker in segment for marker in _ASSERTION_MARKERS):
+            elif body and _ASSERTION_RE.search(body):
                 if name not in assertion_failed:
                     assertion_failed.append(name)
 
@@ -597,10 +599,10 @@ class GenericAdapter(Adapter):
                 skipped_count = value
 
         counters = (
-            ("passed", r"(\d+)\s+passed\b"),
-            ("failed", r"(\d+)\s+failed\b"),
-            ("error", r"(\d+)\s+errors?\b"),
-            ("skipped", r"(\d+)\s+(?:skipped|pending|ignored)\b"),
+            ("passed", r"(?m)^(?:[=#*\s-]*|Tests:\s*)?(\d+)\s+passed\b"),
+            ("failed", r"(?m)^(?:[=#*\s-]*|Tests:\s*[^,\n]*,\s*)?(\d+)\s+failed\b"),
+            ("error", r"(?m)^(?:[=#*\s-]*|Tests:\s*[^,\n]*,\s*)?(\d+)\s+errors?\b"),
+            ("skipped", r"(?m)^(?:[=#*\s-]*|Tests:\s*[^,\n]*,\s*)?(\d+)\s+(?:skipped|pending|ignored)\b"),
             ("passed", r"(?m)^#\s*pass\s+(\d+)\s*$"),
             ("failed", r"(?m)^#\s*fail\s+(\d+)\s*$"),
             ("skipped", r"(?m)^#\s*skipped\s+(\d+)\s*$"),
@@ -610,7 +612,7 @@ class GenericAdapter(Adapter):
             if matches:
                 set_count(attr, int(matches[-1]))
         minitest = re.search(
-            r"(\d+)\s+runs,\s*\d+\s+assertions,\s*(\d+)\s+failures,\s*(\d+)\s+errors,\s*(\d+)\s+skips",
+            r"(?m)^(\d+)\s+runs,\s*\d+\s+assertions,\s*(\d+)\s+failures,\s*(\d+)\s+errors,\s*(\d+)\s+skips",
             output,
         )
         if minitest:
@@ -620,7 +622,7 @@ class GenericAdapter(Adapter):
             skipped_count = skips
             passed_count = max(0, total - failures - errors_num - skips)
         rspec = re.search(
-            r"(\d+)\s+examples?,\s*(\d+)\s+failures?(?:,\s*(\d+)\s+pending)?",
+            r"(?m)^(\d+)\s+examples?,\s*(\d+)\s+failures?(?:,\s*(\d+)\s+pending)?",
             output,
         )
         if rspec:
@@ -630,8 +632,8 @@ class GenericAdapter(Adapter):
             failed_count = failures
             skipped_count = pending
             passed_count = max(0, total - failures - pending)
-        phpunit_ok = re.search(r"OK\s*\((\d+)\s+tests?", output)
-        if phpunit_ok:
+        phpunit_ok = re.search(r"(?m)^OK\s*\((\d+)\s+tests?", output)
+        if phpunit_ok and returncode == 0 and not failed and not errors:
             passed_count = int(phpunit_ok.group(1))
             failed_count = 0
             error_count = 0
@@ -671,8 +673,7 @@ class GenericAdapter(Adapter):
         if skipped_count is None and (passed or failed or errors or skipped):
             skipped_count = len(skipped)
 
-        lowered = output.lower()
-        syntax = any(marker in lowered for marker in _SYNTAX_MARKERS) or bool(
+        syntax = any(pattern.search(output) for pattern in _SYNTAX_PATTERNS) or bool(
             NOT_FOUND_RE.search(output)
         )
         assertion = bool(assertion_failed) and not syntax
@@ -719,13 +720,8 @@ class GenericAdapter(Adapter):
             for part in parts[:-1]
         ):
             return True
-        lowered = parts[-1].lower()
-        return bool(
-            re.match(
-                r"^(?:test_.+|.+_test|.+_spec|.+\.(?:test|spec)|.+tests?|.+spec)\.\w+$",
-                lowered,
-            )
-        )
+        name = parts[-1]
+        return bool(_TEST_FILE_RE.match(name)) or bool(_TEST_FILE_RE.match(name.lower()))
 
     def _preferred_suffix(self, root: Path) -> str:
         counts = self._source_suffix_counts(root)

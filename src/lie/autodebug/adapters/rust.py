@@ -108,16 +108,43 @@ class RustAdapter(Adapter):
             elif status == "ignored" and name not in skipped_tests:
                 skipped_tests.append(name)
 
+        stdout_blocks: dict[str, str] = {}
+        block_re = re.compile(r"^----\s+(.+?)\s+stdout\s+----\s*$")
+        current_block: str | None = None
+        current_lines: list[str] = []
+        for raw in lines:
+            stripped = raw.strip()
+            header = block_re.match(stripped)
+            if header:
+                if current_block is not None:
+                    stdout_blocks[current_block] = "\n".join(current_lines)
+                current_block = header.group(1).strip()
+                current_lines = []
+                continue
+            if current_block is not None:
+                if stripped in {"failures:", "error: test failed"} or stripped.startswith("test result:"):
+                    stdout_blocks[current_block] = "\n".join(current_lines)
+                    current_block = None
+                    current_lines = []
+                else:
+                    current_lines.append(raw)
+        if current_block is not None:
+            stdout_blocks[current_block] = "\n".join(current_lines)
+
         for position, (index, name, status) in enumerate(events):
             if status != "FAILED":
                 continue
-            end = events[position + 1][0] if position + 1 < len(events) else len(lines)
-            segment_lines: list[str] = []
-            for raw in lines[index + 1 : end]:
-                if raw.strip().startswith("test result:"):
-                    break
-                segment_lines.append(raw)
-            segment = "\n".join(segment_lines)
+            if name in stdout_blocks:
+                segment = stdout_blocks[name]
+            else:
+                end = events[position + 1][0] if position + 1 < len(events) else len(lines)
+                segment_lines: list[str] = []
+                for raw in lines[index + 1 : end]:
+                    stripped = raw.strip()
+                    if stripped.startswith("test result:") or block_re.match(stripped):
+                        break
+                    segment_lines.append(raw)
+                segment = "\n".join(segment_lines)
             if any(marker in segment for marker in _ASSERTION_MARKERS):
                 if name not in assertion_failed:
                     assertion_failed.append(name)

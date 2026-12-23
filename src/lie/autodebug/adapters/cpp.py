@@ -81,7 +81,7 @@ class CppAdapter(Adapter):
         failed: list[str] = []
         passed_tests: list[str] = []
         patterns = (
-            r"\[  FAILED  \]\s+([^\s(]+)",
+            r"\[  FAILED  \]\s+(?!\d+\s+tests?\b)([^\s(]+)",
             r"\[       OK \]\s+([^\s(]+)",
             r"(?m)^FAIL\s+([^\s:]+)",
             r"(?m)^FAILED[:\s]+([^\s:]+)",
@@ -92,8 +92,16 @@ class CppAdapter(Adapter):
                 target = passed_tests if pattern.startswith(r"\[       OK") else failed
                 if name not in target:
                     target.append(name)
-        failed = [name for name in failed if not name.lower().startswith("tests")]
-        passed_tests = [name for name in passed_tests if not name.lower().startswith("tests")]
+        failed = [
+            name
+            for name in failed
+            if not name.lower().startswith("tests") and not name.isdigit()
+        ]
+        passed_tests = [
+            name
+            for name in passed_tests
+            if not name.lower().startswith("tests") and not name.isdigit()
+        ]
 
         passed_total: int | None = None
         failed_total: int | None = None

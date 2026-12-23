@@ -123,42 +123,72 @@ class JavaAdapter(Adapter):
             current_failure = None
             block_has_assertion = False
 
-        failure_positions: list[tuple[int, str, bool]] = []
+        failure_positions: list[tuple[int, str, bool, bool]] = []
         for index, line in enumerate(lines):
             line = line.rstrip()
             match = _FAILURE_LINE.match(line)
             if match:
                 identifier = f"{match.group(1)}.{match.group(2)}"
-                failure_positions.append((index, identifier, match.group(3) == "ERROR"))
+                failure_positions.append((index, identifier, match.group(3) == "ERROR", False))
                 continue
             surefire = _SUREFIRE_LINE.match(line)
             if surefire:
                 identifier = f"{surefire.group(1)}.{surefire.group(2)}"
                 tail = surefire.group(3) or ""
-                if identifier not in output[: lines[index].find(line)] and not tail.lstrip().startswith(
+                if not tail.lstrip().startswith(
                     ("Tests run:", "Failed to execute goal", "BUILD", "For more information")
                 ):
-                    failure_positions.append((index, identifier, False))
-            # Stack traces may have the failure marker immediately prefixing the test id.
-            for legacy in re.finditer(r"<<< (?:FAILURE|ERROR)!\s*--\s*in\s+([\w.$]+)", line):
-                failure_positions.append((index, legacy.group(1), "ERROR" in line))
+                    failure_positions.append((index, identifier, False, False))
+                continue
+            # Class-level summary markers (`-- in ExampleTest`) are only used if
+            # no method-level record was reported for that class.
+            for legacy in re.finditer(r"<<< (FAILURE|ERROR)!\s*--\s*in\s+([\w.$]+)", line):
+                failure_positions.append((index, legacy.group(2), legacy.group(1) == "ERROR", True))
+
+        method_classes = {
+            ident.rsplit(".", 1)[0]
+            for _, ident, _, is_class_summary in failure_positions
+            if not is_class_summary and "." in ident
+        }
+        # Also record error outcomes declared in the final Errors: section.
+        in_errors_section = False
+        error_section_ids: set[str] = set()
+        for line in lines:
+            stripped = line.strip()
+            if stripped == "[ERROR] Errors:":
+                in_errors_section = True
+                continue
+            if stripped in {"[ERROR] Failures:", "[INFO]"} or stripped.startswith("[INFO] Tests run:"):
+                in_errors_section = False
+                continue
+            if in_errors_section:
+                sec = _SUREFIRE_LINE.match(line.rstrip())
+                if sec:
+                    error_section_ids.add(f"{sec.group(1)}.{sec.group(2)}")
 
         # Deduplicate positions and order them by line.
         seen_positions: set[tuple[int, str]] = set()
         ordered: list[tuple[int, str, bool]] = []
-        for item in sorted(failure_positions, key=lambda value: value[0]):
-            key = (item[0], item[1])
+        for index, identifier, is_error, is_class_summary in sorted(
+            failure_positions, key=lambda value: value[0]
+        ):
+            if is_class_summary and identifier in method_classes:
+                continue
+            key = (index, identifier)
             if key in seen_positions:
                 continue
             seen_positions.add(key)
-            ordered.append(item)
+            ordered.append((index, identifier, is_error or identifier in error_section_ids))
 
+        error_ids = {ident for _, ident, is_error in ordered if is_error}
         for position, (index, identifier, is_error) in enumerate(ordered):
             end = ordered[position + 1][0] if position + 1 < len(ordered) else len(lines)
             segment = "\n".join(lines[index:end])
-            target = errors if is_error else failed
-            if identifier not in target:
-                target.append(identifier)
+            if identifier in error_ids:
+                if identifier not in errors:
+                    errors.append(identifier)
+            elif identifier not in failed:
+                failed.append(identifier)
             if any(marker in segment for marker in _ASSERTION_MARKERS):
                 if identifier not in assertion_failed:
                     assertion_failed.append(identifier)
@@ -191,7 +221,7 @@ class JavaAdapter(Adapter):
         syntax = any(marker in output for marker in _SYNTAX_MARKERS) or any(
             pattern.search(output) for pattern in _SYNTAX_PATTERNS
         )
-        assertion = (bool(assertion_failed) or bool(failed) or bool(errors)) and not syntax
+        assertion = bool(assertion_failed) and not syntax
         meaningful = [line.strip() for line in lines if line.strip()]
         summary = clip(meaningful[-1]) if meaningful else ""
         return RunAnalysis(
