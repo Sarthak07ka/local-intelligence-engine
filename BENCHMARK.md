@@ -240,25 +240,86 @@ $ .venv/bin/lie --state "$HOME/.cache/lie-bench-smoke" bench run --run-id smoke2
 
 ---
 
-## Phase 4 — Scoring log (not started)
+## Phase 4 — Scoring log
 
 Scoring formula: a task is **PASS** only if its frozen pass test fails before the fix and passes after the engine's own fix, with all existing Apex tests/build still passing and no pass-test edits. If a human or another AI made the change (or guided it beyond setup), mark it **aided** and it does not count as an unaided pass. Target: **8/10 unaided passes**; next milestone **10/10**.
 
 Fill one row per task per full rerun. Failure analysis and the rerun after fixing the most common failure go below the table.
 
+### Run 1 — official baseline run (complete)
+
+- **Run ID:** `run1`; started `2026-12-23T07:28:04+00:00`, finished `2026-12-23T08:25:14+00:00`.
+- **Model:** local `qwen3:8b` only (`num_ctx=20480`, `context_chars=42000`, up to 5 attempts per task). No paid API calls.
+- **Result:** **3/10 passed** (`B1`, `B3`, `F2`), 7 failed with attempts exhausted.
+- **Elapsed:** 3,430.125 s (57m 10s) wall clock for all 10 tasks.
+- **Tokens:** 319,997 input / 25,702 output (345,699 total). Tokens for a timed-out model call are unavailable and recorded as zero for that call.
+- **Artifacts:** `~/.lie/benchmark/runs/run1/` (`run.json`, `run-report.md`, per-task `summary.json`, prompts, proposals, patches, verification output). Left untouched.
+- **Unaided?** Yes. The engine received only each task's short plain-language goal and used local `qwen3:8b`; no human, GPT, assistant or Antigravity help was given to the engine's answers. Post-run failure diagnosis (engineering only, not solving tasks) was discussed with GPT/Codex.
+
 | Task | Type | Run 1 result | Unaided? | Time | Tokens (in/out) | Model | Help / notes |
 |---|---|---|---|---|---|---|---|
-| B1 | Bug | Pending | — | — | — | — | — |
-| B2 | Bug | Pending | — | — | — | — | — |
-| B3 | Bug (frontend) | Pending | — | — | — | — | — |
-| B4 | Bug | Pending | — | — | — | — | — |
-| F1 | Feature | Pending | — | — | — | — | — |
-| F2 | Feature | Pending | — | — | — | — | — |
-| F3 | Feature | Pending | — | — | — | — | — |
-| F4 | Feature (frontend) | Pending | — | — | — | — | — |
-| H1 | Hard — Google Sign-In | Pending | — | — | — | — | — |
-| H2 | Hard — alert acknowledgement | Pending | — | — | — | — | — |
+| B1 | Bug | **PASS** (2 attempts; commit `29e5ef4a24`) | Yes | 100.45 s | 10,506 / 1,156 | qwen3:8b | Attempt 1 applied an incomplete fix (`pass-test` exit 1); attempt 2 fixed `incidents` as well and all 4 gates passed. |
+| B2 | Bug | **FAIL** — attempts exhausted | Yes | 345.53 s | 52,612 / 4,293 | qwen3:8b | Attempts 1–4 rejected edits (`replace` no-op ×1, anchor matched 0 times ×3); attempt 5 applied an edit referencing undefined `root_validator`, breaking collection (`NameError`) in pass-test and existing backend tests. No commit. |
+| B3 | Bug (frontend) | **PASS** (1 attempt; commit `1d857cf1b3`) | Yes | 32.80 s | 1,572 / 152 | qwen3:8b | Normalized trailing slash in `frontend/src/api/client.ts`; all 4 gates passed. |
+| B4 | Bug | **FAIL** — attempts exhausted | Yes | 154.62 s | 29,596 / 1,211 | qwen3:8b | Attempt 1 applied a bounded-retry change but pass-test still failed; attempts 2/4 rejected anchors (0 matches); attempts 3/5 duplicate proposals. No commit. |
+| F1 | Feature | **FAIL** — attempts exhausted | Yes | 283.97 s | 39,461 / 3,317 | qwen3:8b | All 5 attempts rejected before verification: attempts 1–4 `replace` anchors matched 0 times (model tried to edit non-existent route/store blocks); attempt 5 duplicate proposal. No commit. |
+| F2 | Feature | **PASS** (1 attempt; commit `202d2ba65c`) | Yes | 81.98 s | 9,417 / 349 | qwen3:8b | Added SQLite delete and DELETE route; all 4 gates passed. |
+| F3 | Feature | **FAIL** — attempts exhausted | Yes | 337.93 s | 53,590 / 2,916 | qwen3:8b | Attempt 1 applied an incomplete query-filter change (pass-test exit 1); attempts 2–3 rejected anchors, attempt 4 no-op edit, attempt 5 duplicate proposal. No commit. |
+| F4 | Feature (frontend) | **FAIL** — attempts exhausted | Yes | 486.47 s | 32,133 / 4,744 | qwen3:8b | Attempt 1 rejected for targeting the frozen test file; attempt 2 created `queryCsv.ts` with an unterminated string literal, failing pass-test and frontend build; attempt 3 rejected overwrite with non-empty `old`; attempts 4–5 rejected anchors. No commit. |
+| H1 | Hard — Google Sign-In | **FAIL** — attempts exhausted | Yes | 1,113.45 s | 34,033 / 4,449 | qwen3:8b | Attempts 1 and 3 timed out at the 300 s model limit; attempt 2 applied an edit importing nonexistent `auth_router` (`ImportError`); attempts 4–5 rejected anchors (model tried to replace code it planned to add). No commit. |
+| H2 | Hard — alert acknowledgement | **FAIL** — attempts exhausted | Yes | 492.26 s | 57,077 / 3,115 | qwen3:8b | Attempt 1 applied a partial multi-file change but pass-test failed and `LivePitWall.tsx` had a TypeScript syntax error (`TS1005`); attempt 2 rejected anchor (0 matches); attempt 3 no-op edit; attempts 4–5 duplicate proposals. No commit. |
 
-### Failure analysis and rerun
+**Run 1 totals:** 39 attempts: 3 passed, 7 failed verification, 21 rejected edits (16 `replace` anchors matched zero times, 3 no-op `replace`, 1 attempt to edit a frozen test, 1 malformed overwrite), 6 duplicate proposals, 2 model timeouts.
 
-_To be completed after Phase 4 Run 1. Fix the most common failure first, then rerun all 10 tasks and record both runs._
+### Failure analysis (Run 1 → next attempt)
+
+1. **Dominant failure — unusable edit anchors (21 of 36 failed attempts).** The local 8B model often copied or invented anchors that did not match the file exactly. In some cases a small indentation difference caused the mismatch (for example B2's `ResearchQueryRequest` field was copied with 8 leading spaces instead of 4); in others the model tried to `replace` a block that did not exist yet instead of using `create`, `append` or a creation edit (F1, H1, H2). The next engine change should make edit application tolerant of whitespace-only anchor differences when the match is unique, and make the prompt/rule explicit that new blocks cannot be `replace`d.
+2. **Repeated proposals waste attempts (6 of 36 failed attempts).** After an invalid edit, the model sometimes returned the same edit again and the engine only logged a duplicate; a duplicate currently consumes an attempt. Tightening feedback and/or rejecting repeated proposals without spending a Docker verification is an engine-side improvement.
+3. **Model capability limits.** Several failures were genuine model mistakes even after an edit applied: undefined names/imports (B2, H1), incomplete multi-file changes (B4, F3, H2), malformed TypeScript (F4, H2), and two 300 s timeouts on the large H1 prompt. These are not test or benchmark-rule issues.
+
+No benchmark test, pass test, task table or scoring rule was changed after the freeze for Run 1. The only pre-Run-1 engine change was commit `f30e663` (default benchmark model timeout 360 s → 300 s), made before any task ran and recorded in Phase 3.
+
+### Engine hardening after Run 1 (before Run 2)
+
+Targeted an edit-application problem, not the model or the tests:
+
+- **Whitespace-tolerant unique anchors.** If an exact `old` anchor does not match, `src/lie/bench.py` now retries with a whitespace-normalized search only when it identifies a single unique match, then re-indents the replacement to the matched block's indentation (`_whitespace_tolerant_replace`, `_leading_inline_indent`, `_reindent_replacement`). A no-op or non-unique edit is still rejected before any file is written.
+- **Clearer edit rules in the prompt.** `replace` must target text already present in the shown file; new code or blocks must use `create`, `append` or `overwrite`; identical edits from an earlier attempt must not be repeated.
+- **Tests.** `tests/test_bench.py` grew from 39 to 41 tests covering whitespace-tolerant anchors, re-indentation, non-unique fallback rejection, prompt rules, and the existing gates.
+- **Host verification after hardening:** `.venv/bin/ruff check .` → `All checks passed!`; full suite → `303 passed, 1 warning, 90 subtests passed in 51.21s`. No benchmark pass-test or fixture source was edited.
+
+### Run 2 — INCOMPLETE (stopped on user request)
+
+- **Run ID:** `run2`; started `2026-12-23T09:26:07+00:00`; stopped on user request at about `2026-12-23T09:31Z` during B2 attempt 1's Docker verification. **Not finished; not a completed score run.**
+- **Engine used:** post-Run-1 hardening above (whitespace-tolerant unique anchors, explicit `create`/`append`/`overwrite` rule, duplicate-edit rejection).
+- **Model:** local `qwen3:8b` only (`num_ctx=20480`, `context_chars=42000`, up to 5 attempts per task). No paid API calls.
+- **Partial result:** **0/10 passed so far** — only B1 finished (failed); B2 was interrupted during its first attempt; B3, B4, F1, F2, F3, F4, H1 and H2 were never started.
+- **Artifacts:** `~/.lie/benchmark/runs/run2/` including B1's full attempt files, B2's partial baseline/prompt/context files, and `run-report.md`. The persisted `run.json` was last written at B1's completion (`finished_at: 2026-12-23T09:30:23+00:00`, `elapsed_seconds: 255.67`, `passed_count: 0`, only B1 listed); that field is stale, not a completion timestamp. Run 1 artifacts under `~/.lie/benchmark/runs/run1/` were not modified.
+
+| Task | Type | Run 2 result | Unaided? | Time | Tokens (in/out) | Model | Help / notes |
+|---|---|---|---|---|---|---|---|
+| B1 | Bug | **FAIL** — attempts exhausted | Yes | 255.46 s | 25,935 / 2,705 | qwen3:8b | Attempts 1–2 rejected edits: `Edit 1: replace produced no change in backend/apex/research/query_builder.py` (attempt 2 proposed two no-op replaces). Attempts 3–5 rejected before writing files or calling Docker as `duplicate_proposal` (`Repeated edit proposal from attempt 2`). No commit. |
+| B2 | Bug | **INCOMPLETE** — interrupted during attempt 1 | Yes | 34.94 s to baseline; stopped mid-attempt | — | qwen3:8b | Baseline gates recorded (`pass-test` exit 1, existing backend/frontend tests and build exit 0); attempt 1 context and prompt were generated, but the model/verification step did not finish. No proposal result or commit. |
+| B3 | Bug (frontend) | **NOT RUN** | — | — | — | — | Stopped before starting. |
+| B4 | Bug | **NOT RUN** | — | — | — | — | Stopped before starting. |
+| F1 | Feature | **NOT RUN** | — | — | — | — | Stopped before starting. |
+| F2 | Feature | **NOT RUN** | — | — | — | — | Stopped before starting. |
+| F3 | Feature | **NOT RUN** | — | — | — | — | Stopped before starting. |
+| F4 | Feature (frontend) | **NOT RUN** | — | — | — | — | Stopped before starting. |
+| H1 | Hard — Google Sign-In | **NOT RUN** | — | — | — | — | Stopped before starting. |
+| H2 | Hard — alert acknowledgement | **NOT RUN** | — | — | — | — | Stopped before starting. |
+
+**What the partial Run 2 showed:** duplicate-edit rejection worked as intended — attempts 3–5 were rejected immediately without spending Docker verification runs. However, the local model kept returning the same unchanged no-op replace edits, so B1 still consumed all 5 attempts with no fix applied. One task is not enough to draw a benchmark conclusion; **Run 1 remains the only full official run**.
+
+### Freeze integrity check (after Run 1)
+
+- Recomputed SHA-256 of the frozen 25-line task-table block in this file: `eb7d84941117db987a24f847dda73525680f3cecb7c789a230c3040d20ae5243` — unchanged.
+- All 10 pass-test files at Apex frozen commit `a606c9f2218531121ca6b6ed680369ab5923f055` match the SHA-256 values recorded in the freeze table above.
+- Each passing task commit (`29e5ef4a24`, `1d857cf1b3`, `202d2ba65c`) has the frozen commit as its sole parent and changes **zero** pass-test files.
+- Run 1 artifacts under `~/.lie/benchmark/runs/run1/` were not modified after completion.
+
+### Freeze integrity check (after Run 2 interruption)
+
+- Recomputed SHA-256 of the frozen task-table block is still `eb7d84941117db987a24f847dda73525680f3cecb7c789a230c3040d20ae5243`; all 10 pass-test files at `a606c9f2218531121ca6b6ed680369ab5923f055` still match the freeze table.
+- Run 2 worktrees (`b1-query-summary`, `b2-dataset-validation`) remain at `a606c9f` with no commits and no pass-test edits; Run 2 produced no benchmark commit.
+- Run 1 artifacts under `~/.lie/benchmark/runs/run1/` remain untouched; Run 2 artifacts were left as-is when the run was stopped.
