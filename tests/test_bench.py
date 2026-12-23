@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from lie.bench import (
     DEFAULT_APEX,
+    DEFAULT_MODEL_TIMEOUT,
     PROTECTED_TESTS,
     TASKS,
     TASKS_BY_ID,
@@ -45,6 +46,7 @@ from lie.bench_context import (
     safe_relpath,
     select_context,
 )
+from lie.model import OllamaModel
 
 GOAL = (
     "Delete a gadget from the gadget store: mark the gadget deleted, update the "
@@ -938,6 +940,11 @@ def test_clip_text_and_format_duration():
     assert format_duration(None) == "—"
     assert format_duration(0) == "0m 00s"
     assert format_duration(125.4) == "2m 05s"
+
+
+def test_default_model_timeout_is_accepted_by_ollama_client():
+    client = OllamaModel("qwen3:8b", timeout=DEFAULT_MODEL_TIMEOUT)
+    assert client.timeout == DEFAULT_MODEL_TIMEOUT
 
 
 def test_task_table_and_protected_tests_are_consistent():

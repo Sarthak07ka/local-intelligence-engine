@@ -217,8 +217,8 @@ $ .venv/bin/ruff check .
 All checks passed!
 
 $ .venv/bin/pytest -q
-241 passed, 1 warning, 90 subtests passed in 29.31s
-# 203 existing tests + 38 new tests in tests/test_bench.py; Docker runtime tests included.
+242 passed, 1 warning, 90 subtests passed in 28.50s
+# 203 existing tests + 39 new tests in tests/test_bench.py; Docker runtime tests included.
 
 $ .venv/bin/lie --state "$HOME/.cache/lie-bench-smoke" bench run --run-id smoke1 --tasks B3 --worktrees "$HOME/.cache/lie-bench-smoke/worktrees"
 {"run_id": "smoke1", "task_count": 1, "passed_count": 1, "elapsed_seconds": 36.556,
@@ -235,6 +235,7 @@ $ .venv/bin/lie --state "$HOME/.cache/lie-bench-smoke" bench run --run-id smoke2
 - B1 smoke: attempt 1 fixed `overtakes` only (`pass-test` exit 1; the verification output was fed back into attempt 2 with an excerpted `duck_store.py` read), attempt 2 fixed `incidents` and all gates passed; both attempts recorded in `run-report.md` with diffs and full verification output.
 - Baseline Docker verification on all 10 frozen tasks (scratch run `setupcheck4`, not an official Phase 4 run): every task `pass-test` exit 1 with the expected failure, `backend-existing` 0 (28 passed), `frontend-existing` 0 (2 passed), `frontend-build` 0 (1607 modules transformed); 98.4s total (9–11s per task).
 - Prompt calibration on the largest selected H2 prompt (49,343 characters) reported `prompt_eval_count: 11815` tokens with `num_ctx=20480`, leaving room for the 4,096-token generation cap; no prompt truncation.
+- Pre-flight configuration fix: the first launch of the official `run1` command exited `2` before creating any run directory, worktree, branch or task result: `lie: error: timeout must be a finite number of seconds in (0, 300]` because an engine default model timeout of 360s exceeded the Ollama client's 300s limit. The default was set to 300s, a regression test was added, and Run 1 was started from fresh state. No task had run at that point.
 - Deliberately broken calculator fixture and its separate tests are untouched; all 203 existing host tests remained green.
 
 ---
