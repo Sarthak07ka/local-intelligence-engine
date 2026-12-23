@@ -47,14 +47,17 @@ class DockerSandbox:
         self.timeout = timeout
 
     def test(self, workspace: Path) -> TestResult:
+        with tempfile.TemporaryDirectory(prefix="lie-docker-") as config:
+            return self.run_tests(workspace, config)
+
+    def run_tests(self, workspace: Path, config: str) -> TestResult:
         mount = workspace.resolve().as_posix()
         if any(char in mount for char in ',\n"\r'):
             raise SandboxError("Unsupported Docker mount path")
         name = "lie-" + uuid.uuid4().hex
+        client = ["docker", "--config", config, "--host", "unix:///var/run/docker.sock"]
         command = [
-            "docker",
-            "--host",
-            "unix:///var/run/docker.sock",
+            *client,
             "run",
             "--name",
             name,
@@ -90,6 +93,11 @@ class DockerSandbox:
             *self.test_command,
         ]
         start = time.monotonic()
+        environment = {
+            key: value
+            for key, value in os.environ.items()
+            if key in {"PATH", "LANG", "LC_ALL", "TMPDIR"}
+        }
         try:
             with tempfile.TemporaryFile() as output:
                 # Bound output written by the host Docker client too.
@@ -97,6 +105,7 @@ class DockerSandbox:
                     command,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
+                    env=environment,
                 )
                 assert process.stdout is not None
                 deadline = start + self.timeout
@@ -134,7 +143,8 @@ class DockerSandbox:
                 process.wait()
                 try:
                     subprocess.run(
-                        command[:3] + ["rm", "-f", name],
+                        client + ["rm", "-f", name],
+                        env=environment,
                         capture_output=True,
                         timeout=8,
                         check=False,

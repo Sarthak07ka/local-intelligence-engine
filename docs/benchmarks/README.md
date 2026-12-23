@@ -22,3 +22,5 @@ npm --prefix desktop test
 ```
 
 These are smoke measurements. Use larger labeled fixtures, repeated warm and cold runs, recorded hardware and model versions, and paired single-model/multi-model tasks before comparing architectures.
+
+With local `all-minilm` installed, `lie search fixtures/calculator 'combine two numbers' --embedding-model all-minilm` returned `calculator.py:1–2` as the first result in one host run. The CLI uses local Ollama embeddings, cached SQLite vectors, and reciprocal-rank fusion. The installed Python build has no SQLite extension-loading method, so this bounded implementation computes cosine ranking with the standard library. The result is a smoke check rather than a retrieval accuracy measurement.

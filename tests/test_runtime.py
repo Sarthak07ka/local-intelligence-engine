@@ -192,6 +192,12 @@ def test_real_docker_permissions(tmp_path, monkeypatch):
     marker = tmp_path / "host-canary"
     marker.write_text("private")
     monkeypatch.setenv("LIE_TEST_SECRET", "canary-private-value")
+    config = tmp_path / "docker-client-config"
+    config.mkdir()
+    (config / "config.json").write_text(
+        '{"proxies":{"default":{"httpProxy":"http://canary.invalid:3128"}}}'
+    )
+    monkeypatch.setenv("DOCKER_CONFIG", str(config))
     test = """
 import os
 from pathlib import Path
@@ -202,6 +208,8 @@ class Boundaries(unittest.TestCase):
     def test_permissions(self):
         self.assertNotEqual(os.geteuid(), 0)
         self.assertNotIn("LIE_TEST_SECRET", os.environ)
+        self.assertNotIn("HTTP_PROXY", os.environ)
+        self.assertNotIn("http_proxy", os.environ)
         self.assertFalse(Path("/var/run/docker.sock").exists())
         self.assertFalse(Path(HOST_MARKER).exists())
         self.assertEqual(socket.if_nameindex(), [(1, "lo")])

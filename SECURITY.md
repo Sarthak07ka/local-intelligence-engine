@@ -9,3 +9,5 @@ The runtime accepts whole-file edits only for existing snapshotted Python source
 Use a private state directory, retain only necessary runs, and review exported diffs before applying them. Crash cleanup, whole-patch provenance beyond the local journal, formal security audit and hostile-code attestation remain open.
 
 Hosted provider mode expressly authorizes sending source and diagnostics to the configured HTTPS service. The default CLI has no hosted fallback. The API is loopback-only with host-header and mutation-header defenses, and trusts processes in the local OS session. The Git duplicator creates a new destination without an upstream remote. It copies committed repository data, so committed confidential content is also present in the duplicate.
+
+Docker CLI subprocesses use an empty temporary client configuration and a reduced environment. This keeps host Docker proxy defaults and client credential settings outside the container. The pinned image runs its own timeout wrapper so most interrupted clients cannot leave tests running indefinitely. An administrator can still need to clean up orphaned Docker state.
