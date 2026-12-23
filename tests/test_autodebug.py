@@ -1539,7 +1539,8 @@ def test_engine_unproven_guess_deletes_branch_and_is_not_fixed(tmp_path):
     assert result["original_unchanged"] is True
     report = (run_dir / "report.md").read_text(encoding="utf-8")
     assert "unproven guess" in report
-    assert "false alarm" in report
+    assert "(unconfirmed)" in report
+    assert "(false alarm)" not in report
     assert "No bugs were fixed." in report
     assert "Proof attempts:" in report
 

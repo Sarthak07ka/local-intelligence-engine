@@ -328,6 +328,7 @@ def test_docker_host_prefers_explicit_unix_socket(monkeypatch):
     from lie import sandbox
 
     monkeypatch.setenv("DOCKER_HOST", "unix:///tmp/lie-explicit.sock")
+    monkeypatch.setattr(sandbox.Path, "is_socket", lambda path: str(path) == "/tmp/lie-explicit.sock")
     assert sandbox.docker_host() == "unix:///tmp/lie-explicit.sock"
 
 
@@ -469,3 +470,15 @@ def test_doctor_rejects_non_unix_host(monkeypatch):
     assert probe["docker_host"] == "tcp://10.0.0.5:2375"
     assert probe["docker_socket"] is False
     assert probe["repair_ready"] is False
+
+
+
+def test_explicit_docker_socket_must_exist_without_fallback(monkeypatch, tmp_path):
+    from lie import sandbox
+
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path}/missing.sock")
+    monkeypatch.setattr(
+        sandbox, "_docker_context_host",
+        lambda *args: pytest.fail("An explicit missing socket must not change runtime"),
+    )
+    assert sandbox.docker_host() is None

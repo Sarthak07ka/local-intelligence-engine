@@ -53,7 +53,7 @@ def docker_host() -> str | None:
     """
     configured = os.environ.get("DOCKER_HOST", "")
     if configured.startswith("unix://"):
-        return configured
+        return configured if Path(configured.removeprefix("unix://")).is_socket() else None
     if Path(DEFAULT_DOCKER_HOST.removeprefix("unix://")).is_socket():
         return DEFAULT_DOCKER_HOST
     host = _docker_context_host()

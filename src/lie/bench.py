@@ -1022,9 +1022,19 @@ class BenchmarkEngine:
     @staticmethod
     def _write_json(path: Path, data: Any) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent, delete=False
+            ) as stream:
+                temporary = Path(stream.name)
+                stream.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     @staticmethod
     def _write_text(path: Path, text: str) -> None:
@@ -1418,6 +1428,8 @@ def render_run_report(run_summary: dict[str, Any], task_summaries: list[dict[str
         f"# Apex benchmark engine run `{run_summary['run_id']}`",
         "",
         f"- Started: {run_summary['started_at']}",
+        f"- State: {run_summary.get('state', 'unknown')}",
+        f"- Active task: {run_summary.get('active_task') or '—'}",
         f"- Finished: {run_summary.get('finished_at')}",
         f"- Model: `{run_summary['model']}` (local Ollama, think=false, num_ctx={run_summary['num_ctx']})",
         f"- Docker image: `{run_summary['image']}`",
@@ -1521,6 +1533,9 @@ def run_benchmark(
         "run_id": run_id,
         "started_at": utc_now(),
         "finished_at": None,
+        "state": "running",
+        "active_task": None,
+        "updated_at": utc_now(),
         "model": engine.model_name,
         "num_ctx": engine.num_ctx,
         "context_chars": context_chars or engine.context_chars,
@@ -1539,48 +1554,65 @@ def run_benchmark(
         if task.pass_test not in PROTECTED_TESTS:
             raise ValueError(f"Task {task.id} has no protected pass test entry")
     summaries: list[dict[str, Any]] = []
-    for task in tasks:
-        summary = engine.run_task(
-            task,
-            run_id,
-            run_dir,
-            verify_only=verify_only,
-            context_chars=context_chars,
-        )
-        summaries.append(summary)
-        run_summary["tasks"].append(task.id)
-        if summary.get("passed"):
-            run_summary["passed_count"] += 1
-        # Write incremental summary/report so partial runs remain inspectable.
-        run_summary["finished_at"] = utc_now()
+
+    def persist() -> None:
+        run_summary["updated_at"] = utc_now()
         run_summary["elapsed_seconds"] = round(time.monotonic() - started, 3)
-        run_summary["results"] = [
-            {
-                "id": item["id"],
-                "status": item["status"],
-                "passed": item["passed"],
-                "attempts": len(item["attempts"]),
-                "elapsed_seconds": item.get("elapsed_seconds"),
-                "commit": item.get("commit"),
-                "tokens_in": sum(
-                    int(a.get("usage", {}).get("prompt_eval_count") or 0)
-                    for a in item["attempts"]
-                ),
-                "tokens_out": sum(
-                    int(a.get("usage", {}).get("eval_count") or 0)
-                    for a in item["attempts"]
-                ),
-            }
-            for item in summaries
-        ]
         engine._write_json(run_dir / "run.json", run_summary)
         (run_dir / "run-report.md").write_text(
             render_run_report(run_summary, summaries), encoding="utf-8"
         )
+
+    persist()
+    try:
+        for task in tasks:
+            run_summary["active_task"] = task.id
+            persist()
+            summary = engine.run_task(
+                task,
+                run_id,
+                run_dir,
+                verify_only=verify_only,
+                context_chars=context_chars,
+            )
+            summaries.append(summary)
+            run_summary["tasks"].append(task.id)
+            if summary.get("passed"):
+                run_summary["passed_count"] += 1
+            # Write incremental summary/report so partial runs remain inspectable.
+            run_summary["active_task"] = None
+            run_summary["updated_at"] = utc_now()
+            run_summary["elapsed_seconds"] = round(time.monotonic() - started, 3)
+            run_summary["results"] = [
+                {
+                    "id": item["id"],
+                    "status": item["status"],
+                    "passed": item["passed"],
+                    "attempts": len(item["attempts"]),
+                    "elapsed_seconds": item.get("elapsed_seconds"),
+                    "commit": item.get("commit"),
+                    "tokens_in": sum(
+                        int(a.get("usage", {}).get("prompt_eval_count") or 0)
+                        for a in item["attempts"]
+                    ),
+                    "tokens_out": sum(
+                        int(a.get("usage", {}).get("eval_count") or 0)
+                        for a in item["attempts"]
+                    ),
+                }
+                for item in summaries
+            ]
+            persist()
+    except BaseException as error:
+        run_summary["state"] = (
+            "interrupted" if isinstance(error, (KeyboardInterrupt, SystemExit)) else "failed"
+        )
+        run_summary["error_type"] = type(error).__name__
+        run_summary["stopped_at"] = utc_now()
+        persist()
+        raise
+    run_summary["state"] = "complete"
+    run_summary["active_task"] = None
     run_summary["finished_at"] = utc_now()
-    run_summary["elapsed_seconds"] = round(time.monotonic() - started, 3)
-    engine._write_json(run_dir / "run.json", run_summary)
-    (run_dir / "run-report.md").write_text(
-        render_run_report(run_summary, summaries), encoding="utf-8"
-    )
+    persist()
     return run_summary

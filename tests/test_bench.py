@@ -1168,3 +1168,84 @@ def test_render_run_report_includes_evidence(apexish_repo):
     assert "prompt_file: `/tmp/attempt-1-prompt.txt`" in rendered
     assert "+fixed" in rendered
     assert "verification output line" in rendered
+
+
+@pytest.mark.parametrize("failure", [KeyboardInterrupt, RuntimeError])
+def test_run_checkpoint_tracks_active_task_and_preserves_partial_results(tmp_path, failure):
+    import json
+
+    path = tmp_path / "runs" / "interrupted" / "run.json"
+    observed = []
+
+    def execute(task, run_id, run_dir, **options):
+        checkpoint = json.loads(path.read_text())
+        observed.append(checkpoint)
+        assert checkpoint["state"] == "running"
+        assert checkpoint["active_task"] == task.id
+        assert checkpoint["finished_at"] is None
+        if task.id == "B2":
+            raise failure("interrupted during B2")
+        return {
+            "id": task.id, "title": task.title, "goal": task.goal, "kind": task.kind,
+            "model": "test-model", "branch": "fixture", "worktree": str(tmp_path),
+            "status": "failed", "passed": False, "attempts": [], "commit": None,
+            "elapsed_seconds": 0, "read_reports": [],
+        }
+
+    engine = SimpleNamespace(
+        state=tmp_path, model_name="test-model", num_ctx=2048,
+        context_chars=42000, attempts=1, repo=tmp_path,
+        sandbox=SimpleNamespace(image="test-image"), run_task=execute,
+        _write_json=lambda target, payload: target.write_text(json.dumps(payload)),
+    )
+    with pytest.raises(failure):
+        run_benchmark(engine, run_id="interrupted", task_ids="B1,B2")
+    result = json.loads(path.read_text())
+    assert result["state"] == ("interrupted" if failure is KeyboardInterrupt else "failed")
+    assert result["tasks"] == ["B1"]
+    assert result["active_task"] == "B2"
+    assert result["finished_at"] is None
+    assert result["stopped_at"]
+    assert len(result["results"]) == 1
+    assert len(observed) == 2
+
+
+def test_completed_benchmark_has_terminal_timestamp(tmp_path):
+    import json
+
+    engine = SimpleNamespace(
+        state=tmp_path, model_name="test-model", num_ctx=2048,
+        context_chars=42000, attempts=1, repo=tmp_path,
+        sandbox=SimpleNamespace(image="test-image"),
+        _write_json=lambda target, payload: target.write_text(json.dumps(payload)),
+    )
+    task = TASKS_BY_ID["B1"]
+    engine.run_task = lambda *args, **kwargs: {
+        "id": task.id, "title": task.title, "goal": task.goal, "kind": task.kind,
+        "model": "test-model", "branch": "fixture", "worktree": str(tmp_path),
+        "status": "failed", "passed": False, "attempts": [], "commit": None,
+        "elapsed_seconds": 0, "read_reports": [],
+    }
+    result = run_benchmark(engine, run_id="completed", task_ids="B1")
+    assert result["state"] == "complete"
+    assert result["finished_at"]
+    assert result["active_task"] is None
+    assert result["passed_count"] == 0
+
+
+def test_checkpoint_write_failure_preserves_last_complete_json(tmp_path, monkeypatch):
+    import json
+
+    from lie import bench
+
+    path = tmp_path / "run.json"
+    bench.BenchmarkEngine._write_json(path, {"state": "running"})
+
+    def fail_replace(source, destination):
+        raise OSError("simulated disk failure")
+
+    monkeypatch.setattr(bench.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="disk failure"):
+        bench.BenchmarkEngine._write_json(path, {"state": "complete"})
+    assert json.loads(path.read_text()) == {"state": "running"}
+    assert list(tmp_path.iterdir()) == [path]

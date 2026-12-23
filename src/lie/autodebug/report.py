@@ -147,7 +147,7 @@ def build_report(run: dict[str, Any]) -> str:
         failed_any = True
         lines.append(
             f"- **Bug {int(item.get('index', 0)):02d} — {item.get('title', '')}** is an unproven guess "
-            f"(false alarm): {item.get('reason') or 'no failing proof test verified'}"
+            f"(unconfirmed): {item.get('reason') or 'no failing proof test verified'}"
         )
         attempts = item.get("proof_attempts") or []
         if attempts:
