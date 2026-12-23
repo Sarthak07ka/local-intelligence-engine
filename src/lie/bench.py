@@ -581,6 +581,8 @@ def build_prompt(
             "- The repository includes the acceptance test for this task; read it carefully because it defines the exact required behavior and names.\n"
             "- The verification harness runs the acceptance test, the existing backend tests, the existing frontend tests, and the frontend build inside an isolated Docker container.\n"
             "- Paths in edits are relative to the repository root. Use exact whitespace and indentation from the files shown.\n"
+            "- Only `replace` text that already exists in the shown file. New code or blocks that are not present yet cannot be `replace`d: use `create` for a new file, `append` to add code to the end of an existing file, or `overwrite` to replace an existing small file.\n"
+            "- If an attempt's edit was rejected or repeated, do not send the same edit again; inspect the rejection/failure and change the proposal.\n"
             "- Keep changes minimal but complete; do not leave placeholder code."
         ),
         "REPOSITORY FILES (read in verified chunks):",
@@ -611,12 +613,13 @@ def build_prompt(
         "  ]\n"
         "}\n"
         "Edit actions:\n"
-        '- "replace": "old" is a non-empty exact substring that occurs exactly once in the existing file; "new" replaces it. Include enough surrounding lines in "old" to be unique, without line numbers.\n'
+        '- "replace": "old" is a non-empty substring that occurs exactly once in the existing file; "new" replaces it. Include enough surrounding lines in "old" to be unique, without line numbers. Never target text that is not already in the file; a unique anchor with only whitespace/indentation differences may be matched.\n'
         '- "create": create a new source file that does not exist yet; put the complete file content in "new" and leave "old" empty. New files may only be created under backend/apex/ or frontend/src/.\n'
-        '- "append": add "new" to the end of an existing file.\n'
-        '- "overwrite": replace the entire content of an existing small file with "new".\n'
+        '- "append": add "new" to the end of an existing file; leave "old" empty. Use this for new code in an existing file when no existing block should be replaced.\n'
+        '- "overwrite": replace the entire content of an existing small file with "new"; leave "old" empty.\n'
         "Rules for edits: one to twelve objects applied in order; never target test files; "
-        "use exact code from the files; keep comments and style consistent; finish the implementation."
+        "copy existing code from the files shown; never use replace for new blocks that do not exist yet; "
+        "use create/append/overwrite for new code; do not repeat a rejected edit; keep comments and style consistent; finish the implementation."
     )
     return "\n\n".join(sections)
 
@@ -704,6 +707,70 @@ def _create_allowed(relative: str) -> bool:
     return relative.startswith("backend/apex/") or relative.startswith("frontend/src/")
 
 
+def _leading_inline_indent(text: str) -> str:
+    leading = text[: len(text) - len(text.lstrip())]
+    if not leading or "\n" in leading or "\r" in leading:
+        return ""
+    return leading if all(char in " \t" for char in leading) else ""
+
+
+def _reindent_replacement(new: str, old_indent: str, actual_indent: str) -> str:
+    """Shift replacement lines by the anchor indentation difference."""
+    if not old_indent or old_indent == actual_indent:
+        return new
+    shifted: list[str] = []
+    for line in new.splitlines(keepends=True):
+        if line.strip() and line.startswith(old_indent):
+            shifted.append(actual_indent + line[len(old_indent) :])
+        else:
+            shifted.append(line)
+    return "".join(shifted)
+
+
+def _whitespace_tolerant_replace(
+    existing: str, old: str, new: str
+) -> tuple[str | None, int]:
+    """Match an anchor differing only in whitespace; accept only one match.
+
+    Returns ``(replacement_content, match_count)``. Content is None unless the
+    whitespace-normalized anchor occurs exactly once. Leading indentation is
+    included in the matched span and the replacement is reindented to match it
+    when the anchor supplied line indentation.
+    """
+    tokens = old.split()
+    if not tokens:
+        return None, 0
+    pattern = (
+        r"(?<!\S)"
+        + r"\s+".join(re.escape(token) for token in tokens)
+        + r"(?!\S)"
+    )
+    old_indent = _leading_inline_indent(old)
+    trailing_newline = "\n" in old[len(old.rstrip()) :]
+    spans: list[tuple[int, int, str]] = []
+    for match in re.finditer(pattern, existing):
+        start, end = match.span()
+        actual_indent = ""
+        if old_indent:
+            line_start = existing.rfind("\n", 0, start) + 1
+            prefix = existing[line_start:start]
+            if any(char not in " \t" for char in prefix):
+                continue
+            actual_indent = prefix
+            start = line_start
+        if trailing_newline:
+            ending = re.match(r"[ \t]*\r?\n", existing[end:])
+            if not ending:
+                continue
+            end += ending.end()
+        spans.append((start, end, actual_indent))
+    if len(spans) != 1:
+        return None, len(spans)
+    start, end, actual_indent = spans[0]
+    replacement = _reindent_replacement(new, old_indent, actual_indent)
+    return existing[:start] + replacement + existing[end:], 1
+
+
 def apply_edits(root: Path, edits: list[BenchEdit]) -> list[str]:
     """Validate and apply edits atomically; return changed relative paths."""
     if not edits or len(edits) > 12:
@@ -754,14 +821,26 @@ def apply_edits(root: Path, edits: list[BenchEdit]) -> list[str]:
             if count == 0:
                 trimmed = old.rstrip("\r\n")
                 if trimmed and trimmed != old:
-                    old = trimmed
-                    count = existing.count(old)
-            if count != 1:
-                raise ValueError(
-                    f"Edit {index}: replace in {relative} matched old text {count} times; it must match exactly once. "
-                    "Copy the exact unique lines from the file, without line numbers."
+                    trimmed_count = existing.count(trimmed)
+                    if trimmed_count:
+                        old = trimmed
+                        count = trimmed_count
+            if count == 0:
+                content, count = _whitespace_tolerant_replace(
+                    existing, old, edit.new
                 )
-            content = existing.replace(old, edit.new, 1)
+                if count != 1 or content is None:
+                    raise ValueError(
+                        f"Edit {index}: replace in {relative} matched old text {count} times; it must match exactly once. "
+                        "Copy the exact unique lines from the file, without line numbers."
+                    )
+            else:
+                if count != 1:
+                    raise ValueError(
+                        f"Edit {index}: replace in {relative} matched old text {count} times; it must match exactly once. "
+                        "Copy the exact unique lines from the file, without line numbers."
+                    )
+                content = existing.replace(old, edit.new, 1)
             if content == existing:
                 raise ValueError(f"Edit {index}: replace produced no change in {relative}")
         elif action == "append":

@@ -529,6 +529,9 @@ def test_build_prompt_uses_excerpts_history_and_failure(apexish_repo):
     assert "===== END FILE: backend/apex/db/store.py =====" in prompt
     assert "OUTPUT FORMAT:" in prompt
     assert '"action": "replace"' in prompt
+    assert "New code or blocks that are not present yet cannot be `replace`d" in prompt
+    assert "never use replace for new blocks that do not exist yet" in prompt
+    assert "do not repeat a rejected edit" in prompt
 
 
 # ---------------------------------------------------------------------------
@@ -622,6 +625,98 @@ def test_apply_edits_sequential_on_same_file_and_newline_fallback(tmp_path):
     assert (tmp_path / "backend/apex/app.py").read_text() == (
         "value = 3\nother = 4\n\n"
     )
+
+
+def test_apply_edits_whitespace_tolerant_unique_anchor_and_reindent(tmp_path):
+    write_files(
+        tmp_path,
+        {
+            "backend/apex/app.py": (
+                "class Request(BaseModel):\n"
+                '    dataset: str = Field(default="encounters")\n'
+                "\n"
+                "def choose(ready):\n"
+                "    if ready:\n"
+                "        return 1\n"
+                "    return 0\n"
+            )
+        },
+    )
+    changed = apply_edits(
+        tmp_path,
+        [
+            BenchEdit(
+                path="backend/apex/app.py",
+                action="replace",
+                old='        dataset: str = Field(default="encounters")',
+                new='        dataset: str = Field(default="incidents")',
+            ),
+            BenchEdit(
+                path="backend/apex/app.py",
+                action="replace",
+                old="        if ready:\n            return 1\n",
+                new="        if ready:\n            return 2\n",
+            ),
+        ],
+    )
+    assert changed == ["backend/apex/app.py"]
+    assert (tmp_path / "backend/apex/app.py").read_text() == (
+        "class Request(BaseModel):\n"
+        '    dataset: str = Field(default="incidents")\n'
+        "\n"
+        "def choose(ready):\n"
+        "    if ready:\n"
+        "        return 2\n"
+        "    return 0\n"
+    )
+
+
+def test_apply_edits_whitespace_tolerant_requires_unique_match(tmp_path):
+    write_files(
+        tmp_path,
+        {
+            "backend/apex/dup.py": (
+                "def a():\n    value = 1\n\ndef b():\n    value = 1\n"
+            ),
+            "backend/apex/one.py": "def a():\n    value = 1\n",
+        },
+    )
+    with pytest.raises(ValueError, match="matched old text 2 times"):
+        apply_edits(
+            tmp_path,
+            [
+                BenchEdit(
+                    path="backend/apex/dup.py",
+                    action="replace",
+                    old="        value = 1",
+                    new="        value = 2",
+                )
+            ],
+        )
+    with pytest.raises(ValueError, match="matched old text 0 times"):
+        apply_edits(
+            tmp_path,
+            [
+                BenchEdit(
+                    path="backend/apex/one.py",
+                    action="replace",
+                    old="        value = 2",
+                    new="        value = 3",
+                )
+            ],
+        )
+    with pytest.raises(ValueError, match="replace produced no change"):
+        apply_edits(
+            tmp_path,
+            [
+                BenchEdit(
+                    path="backend/apex/one.py",
+                    action="replace",
+                    old="        value = 1",
+                    new="        value = 1",
+                )
+            ],
+        )
 
 
 def test_apply_edits_is_atomic(tmp_path):
