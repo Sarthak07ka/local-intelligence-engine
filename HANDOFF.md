@@ -31,3 +31,5 @@ The first integration cycle fixed benchmark lifecycle timestamps and interruptio
 T3 agent orchestration currently returns Authentication required, including after a refresh retry. User permission was granted, but the connection still needs authentication. Separate Antigravity/OpenCode reviews have not run for this cycle. Continue them from the next published engine commit when the connection is restored. Existing Run 1 and Run 2 benchmark artifacts remain historical evidence. No new official model score was collected in this cycle.
 
 The user explicitly reserved Astra persistent mode for a final pass after later approval. Do not invoke that mode until the user requests it. Remind the user at that final checkpoint.
+
+The follow-up live smoke run chatgpt-cycle01-b3 passed B3 in one local qwen3:8b attempt with four Docker verification gates passing. Artifacts are under ~/.lie/benchmark/runs/chatgpt-cycle01-b3/. The original source and historical run1/run2 artifacts were not changed. The engine checkpoints have now been pushed to origin/main under the user's renewed synchronization authorization.
