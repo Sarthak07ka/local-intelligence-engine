@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import memory_cli, research_cli
 from .artifacts import approve, verified_patch
+from .duplicate import duplicate_repository
 from .gateway import LocalGateway
 from .model import FixtureModel
 from .retrieval import search
@@ -45,6 +46,11 @@ def main() -> int:
     query.add_argument("repository", type=Path)
     query.add_argument("query")
     query.add_argument("--limit", type=int, choices=range(1, 65), default=8)
+    duplicate = commands.add_parser("duplicate")
+    duplicate.add_argument("repository", type=Path)
+    duplicate.add_argument("destination", type=Path)
+    duplicate.add_argument("--agent", required=True)
+    duplicate.add_argument("--ref", default="HEAD")
     mcp = commands.add_parser("mcp")
     mcp.add_argument("repository", type=Path)
     workflow = commands.add_parser("workflow")
@@ -57,6 +63,15 @@ def main() -> int:
     memory_cli.register(commands)
     research_cli.register(commands)
     args = parser.parse_args()
+    if args.command == "duplicate":
+        try:
+            duplicate_result = duplicate_repository(
+                args.repository, args.destination, args.agent, ref=args.ref
+            )
+        except (OSError, ValueError) as error:
+            parser.error(redact_output(str(error)))
+        print(json.dumps(asdict(duplicate_result), indent=2))
+        return 0
     if args.command == "mcp":
         try:
             from .mcp_server import serve as serve_mcp
