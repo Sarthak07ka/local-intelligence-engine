@@ -46,6 +46,16 @@ class Journal:
                     payload TEXT NOT NULL
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS reviews (
+                    sequence INTEGER PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    patch_digest TEXT NOT NULL,
+                    result TEXT NOT NULL,
+                    at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
             db.execute(
                 "CREATE INDEX IF NOT EXISTS events_run ON events(run_id, sequence)"
             )
@@ -99,3 +109,21 @@ class Journal:
                 (limit,),
             ).fetchall()
         return [{"id": run_id, "state": state, "at": at} for run_id, state, at in rows]
+
+    def record_review(self, run_id: str, model: str, digest: str, review: dict) -> None:
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO reviews(run_id, model, patch_digest, result) VALUES (?, ?, ?, ?)",
+                (run_id, model, digest, json.dumps(review)),
+            )
+
+    def reviews(self, run_id: str) -> list[dict]:
+        with self.connect() as db:
+            records = db.execute(
+                "SELECT model, patch_digest, result, at FROM reviews WHERE run_id = ? ORDER BY sequence",
+                (run_id,),
+            ).fetchall()
+        return [
+            {"model": model, "digest": digest, "result": json.loads(review), "at": at}
+            for model, digest, review, at in records
+        ]

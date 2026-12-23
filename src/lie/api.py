@@ -172,7 +172,7 @@ def create_app(
         checked_id(run_id)
         events = journal.history(run_id)
         error = worker_error if run_id == active_id else None
-        return {"id": run_id, "events": events, "worker_error": error}
+        return {"id": run_id, "events": events, "worker_error": error, "reviews": journal.reviews(run_id)}
 
     @app.get("/api/v1/runs/{run_id}/events")
     async def events(run_id: str):

@@ -26,6 +26,8 @@ lie diff RUN_ID
 lie approve RUN_ID
 ```
 
+For a separate local model review, run `lie review RUN_ID --ollama-model YOUR_REVIEW_MODEL`. The review records findings against the verified patch digest and leaves approval to you.
+
 Approval exports the verified diff and prints its path. Review it before applying it to the selected checkout. Source snapshots and run events default to a private `~/.lie` directory. To change this, pass `lie --state PATH` before the subcommand. State must be outside the source repository.
 
 Use `--ollama-model YOUR_INSTALLED_MODEL` to generate a proposal from a real local model. Repeat it to set explicit fallback order. Configure Ollama with `OLLAMA_NO_CLOUD=1` if you require local inference. A self-hosted daemon is treated as a trusted component.

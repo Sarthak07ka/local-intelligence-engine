@@ -9,7 +9,7 @@
 | M3-L | Antigravity and Codex | M1-C | Partial | Bounded AST context and persistent hybrid index | Retrieval and source CLI tests. Tree-sitter and persistent BM25 verified. Local hybrid vector ranking verified on the fixture. Large-repository accuracy benchmarks pending |
 | M3-M | Antigravity and Codex | None | Verified | Explicitly scoped CRUD, expiry and export | Memory store and CLI tests |
 | M4 | Codex | M1-M | Partial | Local fallback and opted-in hosted requests with budgets | Gateway and adapter contract tests. No live hosted verification |
-| M5 | Antigravity and Codex | M2-R | Partial | Dependency-aware orchestration | Task graph and Docker fixture. Specialist review pending |
+| M5 | Antigravity and Codex | M2-R | Partial | Dependency-aware orchestration | Task graph and Docker fixture. Advisory independent review added. Automated specialist assignment and artifacts pending |
 | M6 | Antigravity and Codex | M3-M | Partial | Retrieved source, line evidence and report | Research store, CLI and live docs excerpt |
 | M7 | Codex | M2-R | Partial | Real event-driven workspace with approvals | Loopback FastAPI, React and Playwright CI |
 | M8 | Unassigned | M7 | Planned | Native packaged desktop runtime | Tauri toolchain required |

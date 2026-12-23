@@ -16,6 +16,7 @@ from .gateway import LocalGateway
 from .model import FixtureModel, ModelError
 from .remote import RemoteConfig, RemoteModel
 from .retrieval import RepositoryIndex, search
+from .reviewer import OllamaReviewer
 from .runtime import Runtime
 from .sandbox import DockerSandbox, redact_output
 from .semantic import OllamaEmbedding, hybrid_search
@@ -47,6 +48,9 @@ def main() -> int:
     for command in ("history", "diff", "approve", "cancel", "pause"):
         detail = commands.add_parser(command)
         detail.add_argument("run_id")
+    review = commands.add_parser("review")
+    review.add_argument("run_id")
+    review.add_argument("--ollama-model", required=True)
     query = commands.add_parser("search")
     query.add_argument("repository", type=Path)
     query.add_argument("query")
@@ -203,6 +207,34 @@ def main() -> int:
         except (OSError, ValueError) as error:
             parser.error(redact_output(str(error)))
         print(f"{args.command.capitalize()} requested for {args.run_id}")
+    elif args.command == "review":
+        try:
+            patch, digest = verified_patch(history)
+            verification = next(
+                event["data"]
+                for event in history
+                if event["state"] == "awaiting_approval"
+            )
+            reviewer = OllamaReviewer(args.ollama_model)
+            finding = reviewer.review(
+                history[0]["data"]["goal"], patch, verification["output"]
+            )
+            sanitized = {
+                "verdict": finding.verdict,
+                "summary": redact_output(finding.summary),
+                "findings": [
+                    {
+                        "severity": item.severity,
+                        "path": redact_output(item.path),
+                        "comment": redact_output(item.comment),
+                    }
+                    for item in finding.findings
+                ],
+            }
+            journal.record_review(args.run_id, args.ollama_model, digest, sanitized)
+            print(json.dumps(sanitized, indent=2))
+        except (OSError, ValueError, ModelError) as error:
+            parser.error(redact_output(str(error)))
     elif args.command == "history":
         print(redact_output(json.dumps(history, indent=2)))
     elif args.command in {"diff", "approve"}:

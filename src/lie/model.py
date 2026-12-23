@@ -82,9 +82,7 @@ class Model(Protocol):
         ...
 
 
-def _validate_propose_inputs(
-    goal: str, files: Mapping[str, str], failure: str
-) -> None:
+def _validate_propose_inputs(goal: str, files: Mapping[str, str], failure: str) -> None:
     if not isinstance(goal, str):
         raise TypeError("goal must be a string")
     if not isinstance(failure, str):
@@ -160,7 +158,9 @@ def _validate_base_url(base_url: str) -> str:
     if base_url != base_url.strip():
         raise ValueError("Ollama base_url must not have surrounding whitespace")
     if "\\" in base_url or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in base_url):
-        raise ValueError("Ollama base_url contains invalid whitespace or control characters")
+        raise ValueError(
+            "Ollama base_url contains invalid whitespace or control characters"
+        )
 
     try:
         parts = urlsplit(base_url)
@@ -223,7 +223,9 @@ def _read_bounded(response: Any, limit: int = MAX_RESPONSE_BYTES) -> bytes:
         try:
             declared_length = int(str(declared).strip())
         except (TypeError, ValueError) as exc:
-            raise ModelError("Ollama response had an invalid Content-Length header") from exc
+            raise ModelError(
+                "Ollama response had an invalid Content-Length header"
+            ) from exc
         if declared_length < 0:
             raise ModelError("Ollama response had a negative Content-Length header")
         if declared_length > limit:
@@ -309,7 +311,9 @@ def _parse_generate_response(body: bytes) -> Proposal:
     try:
         envelope = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        raise ModelError("Ollama returned a body that was not valid UTF-8 JSON") from exc
+        raise ModelError(
+            "Ollama returned a body that was not valid UTF-8 JSON"
+        ) from exc
 
     if not isinstance(envelope, dict):
         raise ModelError("Ollama returned a JSON value that was not an object")
@@ -347,7 +351,9 @@ class OllamaModel:
         if not isinstance(model, str) or not model.strip():
             raise ValueError("Ollama model name must be a non-empty string")
         if any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in model):
-            raise ValueError("Ollama model name contains invalid whitespace or control characters")
+            raise ValueError(
+                "Ollama model name contains invalid whitespace or control characters"
+            )
         if (
             isinstance(timeout, bool)
             or not isinstance(timeout, (int, float))
@@ -410,21 +416,32 @@ class OllamaModel:
         except (OSError, http.client.HTTPException) as exc:
             raise ModelError(f"Ollama request failed: {exc}") from exc
 
+    def generate_structured(self, prompt: str, schema: dict) -> bytes:
+        return self._post_json(
+            {
+                "model": self.model,
+                "prompt": prompt,
+                "stream": False,
+                "format": schema,
+            }
+        )
+
     def propose(self, goal: str, files: dict[str, str], failure: str) -> Proposal:
         _validate_propose_inputs(goal, files, failure)
-        payload = {
-            "model": self.model,
-            "prompt": _build_prompt(goal, files, failure),
-            "stream": False,
-            "format": Proposal.model_json_schema(),
-        }
         self.last_usage = {}
-        body = self._post_json(payload)
+        body = self.generate_structured(
+            _build_prompt(goal, files, failure), Proposal.model_json_schema()
+        )
         proposal = _parse_generate_response(body)
         envelope = json.loads(body)
         self.last_usage = {
             key: envelope[key]
-            for key in ("prompt_eval_count", "eval_count", "total_duration", "load_duration")
+            for key in (
+                "prompt_eval_count",
+                "eval_count",
+                "total_duration",
+                "load_duration",
+            )
             if type(envelope.get(key)) is int and envelope[key] >= 0
         }
         return proposal
