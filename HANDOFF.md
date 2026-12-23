@@ -33,3 +33,11 @@ T3 agent orchestration currently returns Authentication required, including afte
 The user explicitly reserved Astra persistent mode for a final pass after later approval. Do not invoke that mode until the user requests it. Remind the user at that final checkpoint.
 
 The follow-up live smoke run chatgpt-cycle01-b3 passed B3 in one local qwen3:8b attempt with four Docker verification gates passing. Artifacts are under ~/.lie/benchmark/runs/chatgpt-cycle01-b3/. The original source and historical run1/run2 artifacts were not changed. The engine checkpoints have now been pushed to origin/main under the user's renewed synchronization authorization.
+
+## Latest cycle (`review/run3-v1`, not merged to `main`)
+
+- Two breaker rounds (Codex `gpt-6.2-sol` + Antigravity `gemini-helium-high`) finished and every finding/decision is recorded in [REVIEWS.md](REVIEWS.md).
+- **Run 3 complete**: 2/10 passed unaided (`B3`, `B4`), 8 failed; recorded beside Run 1 in [BENCHMARK.md](BENCHMARK.md). Biggest engine bug fixed: `duplicate_proposal` in `src/lie/bench.py` now preserves `last_failure` details.
+- Stronger-model proposal (RAM, size, cost) is in [BENCHMARK.md](BENCHMARK.md) — **awaiting user OK**; no model downloaded and no paid API called.
+- Unseen-repo evaluation (`ledger-py`, `booking-ts`, 3 tasks each, no tuning): **1/6 passed** (`unseen-py-3`), 3/6 `proven_unfixed`, 2/6 `no_bugs_found`; original repos unchanged.
+- Do **not** merge to `main` or invoke Astra persistent mode until the user explicitly asks.

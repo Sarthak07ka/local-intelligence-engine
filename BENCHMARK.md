@@ -323,3 +323,66 @@ Targeted an edit-application problem, not the model or the tests:
 - Recomputed SHA-256 of the frozen task-table block is still `eb7d84941117db987a24f847dda73525680f3cecb7c789a230c3040d20ae5243`; all 10 pass-test files at `a606c9f2218531121ca6b6ed680369ab5923f055` still match the freeze table.
 - Run 2 worktrees (`b1-query-summary`, `b2-dataset-validation`) remain at `a606c9f` with no commits and no pass-test edits; Run 2 produced no benchmark commit.
 - Run 1 artifacts under `~/.lie/benchmark/runs/run1/` remain untouched; Run 2 artifacts were left as-is when the run was stopped.
+
+### Run 3 — full rerun on all 10 frozen v1 tasks (complete)
+
+- **Run ID:** `run3`; started `2026-12-23T10:04:49+00:00`, finished `2026-12-23T11:31:13+00:00`.
+- **Engine commit at launch:** `1eb5a0c` (post-Run-1 hardening + honest lifecycle/atomic checkpoints; no task-specific tuning).
+- **Model:** local `qwen3:8b` only (`num_ctx=20480`, `context_chars=42000`, up to 5 attempts per task). No paid API calls.
+- **Result:** **2/10 passed unaided** (`B3`, `B4`), 8 failed with attempts exhausted.
+- **Elapsed:** 5,184.705 s (1h 26m 25s) wall clock for all 10 tasks.
+- **Tokens:** 316,231 input / 34,825 output (351,056 total; timed-out calls record 0).
+- **Artifacts:** `~/.lie/benchmark/runs/run3/` (`run.json`, `run-report.md`, per-task `summary.json`, prompts, proposals, patches, verification output). Left untouched.
+
+| Task | Type | Run 1 | Run 3 | Time (R3) | Tokens in/out (R3) | Failure category (R3) | Notes (R3) |
+|---|---|---|---|---|---|---|---|
+| B1 | Bug | **PASS** (2 att) | **FAIL** (5 att) | 166.74 s | 25,935 / 2,705 | **Engine bug** + model mistake | Attempts 1–2 rejected (`replace` produced no change in `query_builder.py`); attempts 3–5 `duplicate_proposal` repeating attempt 2 after the duplicate handler overwrote `last_failure`. |
+| B2 | Bug | **FAIL** (5 att) | **FAIL** (5 att) | 425.52 s | 55,131 / 2,724 | Model mistake | Attempt 1 no-op replace; attempts 2–4 failed Docker gates (attempt 4 exit `2`); attempt 5 anchor matched 0 times. |
+| B3 | Bug (frontend) | **PASS** (1 att) | **PASS** (1 att; commit `7bf338439c`) | 54.36 s | 1,748 / 152 | — | 1-file fix in `frontend/src/api/client.ts`; all 4 gates passed. |
+| B4 | Bug | **FAIL** (5 att) | **PASS** (2 att; commit `8282ff3dd3`) | 133.05 s | 12,955 / 749 | — | Attempt 1 `pass-test` exit `1`; attempt 2 fixed `backend/apex/live/providers.py`; all 4 gates passed. |
+| F1 | Feature | **FAIL** (5 att) | **FAIL** (5 att) | 372.88 s | 40,341 / 3,910 | Model mistake + engine bug | Attempts 1–4 `replace` anchor matched 0 times in `predictive_research.py`; attempt 5 `duplicate_proposal` repeating attempt 3. |
+| F2 | Feature | **PASS** (1 att) | **FAIL** (5 att) | 249.09 s | 35,167 / 1,559 | **Engine bug** + model mistake | Attempt 1 used `append` (added method outside `SQLiteStore`, `AttributeError`); attempt 2 no-op replace; attempts 3–5 `duplicate_proposal` repeating attempt 1 after `last_failure` was overwritten. |
+| F3 | Feature | **FAIL** (5 att) | **FAIL** (5 att) | 467.76 s | 52,590 / 4,691 | Model mistake | Attempt 1 no-op replace; attempts 2–5 `replace` anchor matched 0 times in `intelligence_sim.py`. |
+| F4 | Feature (frontend) | **FAIL** (5 att) | **FAIL** (5 att) | 758.40 s | 34,777 / 8,281 | Model mistake | Attempts 1/4 mismatched anchors in `ResearchCopilotLab.tsx`; attempt 2 rejected test-file edit (`queryCsv.benchmark.test.ts`); attempts 3/5 created `queryCsv.ts` with unterminated string literal (`frontend-build` exit `1`). |
+| H1 | Hard — Google Sign-In | **FAIL** (5 att) | **FAIL** (5 att) | 1,512.52 s | 0 / 0 | Model mistake (hardware/latency limit) | All 5 calls timed out at 300 s on the 45–51 KB prompt with local `qwen3:8b` (`tok=0+0`). |
+| H2 | Hard — alert acknowledgement | **FAIL** (5 att) | **FAIL** (5 att) | 1,043.24 s | 57,587 / 10,054 | Model mistake | All 5 attempts rejected: large 2.3–3.0 KB `replace` anchors matched 0 times in `LivePitWall.tsx`. |
+
+**Run 3 totals:** 43 attempts: 2 `passed`, 7 `failed_verification`, 22 `rejected_edits` (16 `replace` anchor matched 0 times, 5 `replace` produced no change, 1 attempt to edit a test file), 7 `duplicate_proposal`, 5 `model_error` (all 300 s timeouts on `H1`).
+
+**Run 3 failure grouping:**
+- **Engine bug:** `duplicate_proposal` in `src/lie/bench.py` replaced `last_failure` with a generic duplicate warning instead of preserving the real error/test failure, trapping retries in identical-proposal loops (`B1` ×3, `F2` ×3, `F1` ×1). Fixed in this cycle by prepending the duplicate notice to the existing `last_failure`.
+- **Model mistake:** Mismatched/oversized `replace` anchors (16 attempts, especially `F1`, `F3`, `H2`), no-op replaces (5 attempts), wrong `append` placement (`F2`), unterminated TS string literals (`F4`), test-file edit attempt (`F4`), and 5×300 s local inference timeouts on `H1`'s 45–51 KB prompt.
+- **Unfair test:** **None.** Every task failed its baseline `pass-test` (exit `1`) and passed all three existing gates (`backend-existing=0`, `frontend-existing=0`, `frontend-build=0`).
+
+**Freeze integrity check (after Run 3):**
+- Both passing commits (`7bf338439c8132f48de1960056a26a71f529ebf1`, `8282ff3dd3686be1d6f6409d2917453326325767`) touch exactly 1 source file each (`frontend/src/api/client.ts` and `backend/apex/live/providers.py`) and zero pass-test files.
+- Apex `benchmark/phase2-freeze` remains at `a606c9f2218531121ca6b6ed680369ab5923f055`.
+- Run 1 and Run 2 artifacts remain untouched.
+
+### Stronger-model comparison proposal (NOT executed — awaiting user OK)
+
+To isolate model capability on the **exact same 10 frozen v1 tasks and same engine code** (changing only `--model`), options for the 16 GB M5 MacBook Air (512 GB disk):
+
+| Option | Model | Download size | Peak RAM (with `num_ctx=20480`) | Cost | Notes |
+|---|---|---|---|---|---|
+| **Local A (recommended)** | `qwen2.5-coder:7b` (Q4_K_M, Ollama) | ~4.7 GB | ~7–9 GB unified memory | **$0** (local) | Coding-specialized 7B; fits comfortably alongside Colima/Docker (~2–3 GB) on 16 GB RAM; avoids swap/300 s timeouts. |
+| **Local B** | `qwen2.5-coder:14b` (Q4_K_M, Ollama) | ~9.0 GB | ~12–14 GB unified memory | **$0** (local) | Much stronger coder, but tight on 16 GB unified memory while Colima + Docker run (likely slower on `H1`/`H2`). |
+| **Local C** | `devstral:24b` / `qwen3-coder:30b` | ~14–19 GB | >16 GB | **$0** (local) | Does **not** fit comfortably on 16 GB unified memory — expect heavy swapping/timeouts. Not recommended. |
+| **Hosted API (optional)** | Any opted-in coding API model | 0 GB local | 0 GB model RAM | Paid per token (~$0.20–$3 for ~350k in / 35k out tokens depending on model) | Requires explicit key, data-transfer authorization, and budget cap; not run. |
+
+**No model was downloaded and no paid API was called.** Reply with which option you approve before any download or hosted run.
+
+### Unseen-repo evaluation (generic Auto Debug, no tuning)
+
+Evaluated the unchanged engine on two brand-new local repositories under `~/.lie-workspaces/unseen-eval/` (local `qwen3:8b`, existing local Docker image `lie-apex-test:phase2-frozen`, no downloads, no installs, no prompt/code tuning to either repo, spoiler comments removed before running, `--max-bugs 1 --max-minutes 4 --attempts 3`).
+
+| Run ID | Repo | Mode / task | Result | Time | Tokens | Original unchanged? | Notes |
+|---|---|---|---|---|---|---|---|
+| `unseen-py-1` | `ledger-py` (Python) | Review — find planted `split_total` bug | **FAIL** (`no_bugs_found`) | 3.33 s | 877 | Yes | Missed planted bug in 1 review call. |
+| `unseen-py-2` | `ledger-py` (Python) | Goal — add `summarize_by_category` | **FAIL** (`proven_unfixed`) | 50.88 s | 6,769 | Yes | Proof test committed; fix attempts failed (`invalid_edits: old text must not be empty`, then 2 `duplicate_proposal`). |
+| `unseen-py-3` | `ledger-py` (Python) | Goal — reject negative `rate_percent` in `apply_tax` | **PASS** (`fixed`) | 23.88 s | 2,618 | Yes | Proof test failed on original, fix passed full suite on attempt 1. |
+| `unseen-ts-1` | `booking-ts` (TypeScript) | Review — find planted `overlaps` bug | **FAIL** (`no_bugs_found`) | 2.99 s | 674 | Yes | Missed planted bug in 1 review call. |
+| `unseen-ts-2` | `booking-ts` (TypeScript) | Goal — add `bookingsForRoom` | **FAIL** (`proven_unfixed`) | 128.98 s | 7,996 | Yes | Proof test committed; fix attempt 1 failed tests, attempts 2–3 `duplicate_proposal`. |
+| `unseen-ts-3` | `booking-ts` (TypeScript) | Goal — throw on `endHour < startHour` in `totalHours` | **FAIL** (`proven_unfixed`) | 100.74 s | 8,540 | Yes | Proof test committed; fix attempt 1 failed tests, attempts 2–3 `duplicate_proposal`. |
+
+**Totals:** **1/6 passed (`fixed`)**, 3/6 `proven_unfixed` (proof verified, fix failed/looped), 2/6 missed in review mode. All 6 generated valid `project-config.json`, kept the original repo digest unchanged, and ran offline inside Docker. Note that `unseen-ts-1..3` passed `--config` pointing to the locally installed Vitest binary in `lie-apex-test:phase2-frozen` with `NODE_PATH` (zero Apex references in engine code). Artifacts remain under `~/.lie-unseen-state/auto-debug/runs/`.

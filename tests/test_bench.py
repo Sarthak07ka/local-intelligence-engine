@@ -1500,3 +1500,63 @@ def test_commit_worktree_blocks_rename_from_outside_allowlist(tmp_path, monkeypa
     monkeypatch.setattr(bench, "check_protected_tests", lambda *args: None)
     with pytest.raises(ValueError, match="outside backend/apex/ or frontend/src/"):
         bench.commit_worktree(repo, "bad rename")
+
+
+def test_duplicate_proposal_preserves_previous_failure_details(tmp_path, monkeypatch):
+    from lie import bench
+    from lie.bench import BenchmarkEngine, BenchProposal, CommandResult, VerifyResult
+
+    task = TASKS_BY_ID["B1"]
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(bench, "verify_repository_frozen", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bench, "create_worktree", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bench, "reset_worktree", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        bench,
+        "select_context",
+        lambda *args, **kwargs: SimpleNamespace(
+            to_report=lambda: {
+                "read": [],
+                "read_total_bytes": 0,
+                "read_total_chunks": 0,
+                "coverage_verified": True,
+                "skipped_counts": {},
+            }
+        ),
+    )
+    seen_failures: list[str] = []
+
+    def fake_build_prompt(task, context, *, failure_text, history):
+        seen_failures.append(failure_text)
+        return "prompt"
+
+    monkeypatch.setattr(bench, "build_prompt", fake_build_prompt)
+    dup_proposal = BenchProposal(
+        plan="same edit",
+        edits=[BenchEdit(path="backend/apex/x.py", action="overwrite", old="", new="x = 1\n")],
+    )
+    monkeypatch.setattr(
+        bench,
+        "apply_edits",
+        lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("UNIQUE_FAILURE_DETAIL")),
+    )
+    engine = BenchmarkEngine(repo, state_dir=tmp_path / "state", worktrees=tmp_path / "wt", attempts=3)
+    engine.sandbox = SimpleNamespace(
+        image="lie-apex-test:phase2-frozen",
+        verify=lambda *args, **kwargs: VerifyResult(
+            CommandResult(returncode=1, output="baseline fail", elapsed_seconds=0.1, timed_out=False),
+            {
+                "pass-test": bench.GateResult("pass-test", 1, "baseline fail"),
+                "backend-existing": bench.GateResult("backend-existing", 0, "ok"),
+                "frontend-existing": bench.GateResult("frontend-existing", 0, "ok"),
+                "frontend-build": bench.GateResult("frontend-build", 0, "ok"),
+            },
+        ),
+    )
+    engine.call_model = lambda prompt, attempt: (dup_proposal, {"prompt_eval_count": 1, "eval_count": 1}, 0.1, 0.1)
+    result = engine.run_task(task, "dup-test", tmp_path / "run")
+    assert result["status"] == "failed_attempts_exhausted"
+    assert "UNIQUE_FAILURE_DETAIL" in seen_failures[1]
+    assert "UNIQUE_FAILURE_DETAIL" in seen_failures[2]
+    assert "repeated an earlier attempt" in seen_failures[2]

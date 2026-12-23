@@ -1338,10 +1338,15 @@ class BenchmarkEngine:
                     history.append(
                         f"Attempt {attempt}: duplicate proposal rejected (same edits as attempt {seen_fingerprints[fingerprint]})"
                     )
-                    last_failure = (
+                    notice = (
                         "Your proposal repeated an earlier attempt exactly. "
                         "The previous change did not pass verification. "
-                        "Inspect the failure output and propose a different, corrected edit."
+                        "Inspect the failure output below and propose a different, corrected edit."
+                    )
+                    last_failure = (
+                        f"{notice}\n\n{last_failure}"
+                        if last_failure and not last_failure.startswith(notice)
+                        else notice
                     )
                     continue
                 seen_fingerprints[fingerprint] = attempt
