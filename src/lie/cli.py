@@ -13,11 +13,12 @@ from .artifacts import approve, verified_patch
 from .doctor import inspect_environment
 from .duplicate import duplicate_repository
 from .gateway import LocalGateway
-from .model import FixtureModel
+from .model import FixtureModel, ModelError
 from .remote import RemoteConfig, RemoteModel
 from .retrieval import RepositoryIndex, search
 from .runtime import Runtime
 from .sandbox import DockerSandbox, redact_output
+from .semantic import OllamaEmbedding, hybrid_search
 from .store import Journal
 from .workflow import load_manifest, run_workflow
 from .workspace import CODE_TYPES, read_source
@@ -51,6 +52,10 @@ def main() -> int:
     query.add_argument("query")
     query.add_argument(
         "--persist", action="store_true", help="Keep a private incremental index"
+    )
+    query.add_argument(
+        "--embedding-model",
+        help="Use an installed local Ollama model for hybrid ranking",
     )
     query.add_argument("--limit", type=int, choices=range(1, 65), default=8)
     commands.add_parser("doctor")
@@ -131,7 +136,7 @@ def main() -> int:
         try:
             repo = args.repository.resolve(strict=True)
             files = read_source(repo, CODE_TYPES)
-            if args.persist:
+            if args.persist or args.embedding_model:
                 state = args.state.resolve()
                 if state.is_relative_to(repo):
                     raise ValueError("State must be outside the source repository")
@@ -141,10 +146,18 @@ def main() -> int:
                 identifier = hashlib.sha256(str(repo).encode()).hexdigest()
                 index = RepositoryIndex(index_dir / (identifier + ".sqlite"))
                 index.sync(files)
-                hits = index.query(args.query, args.limit)
+                if args.embedding_model:
+                    hits = hybrid_search(
+                        index,
+                        args.query,
+                        args.limit,
+                        OllamaEmbedding(args.embedding_model),
+                    )
+                else:
+                    hits = index.query(args.query, args.limit)
             else:
                 hits = search(files, args.query, args.limit)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, ModelError) as error:
             parser.error(redact_output(str(error)))
         print(redact_output(json.dumps([asdict(hit) for hit in hits], indent=2)))
         return 0

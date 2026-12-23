@@ -547,3 +547,18 @@ class RepositoryIndex:
             )
             for path, start, end, text, raw_symbol, version in rows
         ]
+
+    def corpus(self, limit: int) -> list[IndexedHit]:
+        """List source spans for a bounded semantic search."""
+        with self._connect() as db:
+            rows = db.execute(
+                """
+                SELECT path, start, end, text, raw_symbol, version
+                FROM chunks ORDER BY path, start, end, raw_symbol LIMIT ?
+                """,
+                (max(0, min(limit, MAX_CHUNKS)),),
+            ).fetchall()
+        return [
+            IndexedHit(path, start, end, text, symbol, version)
+            for path, start, end, text, symbol, version in rows
+        ]
