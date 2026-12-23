@@ -786,7 +786,7 @@ def test_apply_edits_validation_errors(tmp_path):
                     path="scripts/tool.py", action="create", old="", new="x = 1\n"
                 )
             ],
-            "new files may only be created under",
+            "outside backend/apex/ or frontend/src/",
         ),
         (
             [
@@ -1249,3 +1249,182 @@ def test_checkpoint_write_failure_preserves_last_complete_json(tmp_path, monkeyp
         bench.BenchmarkEngine._write_json(path, {"state": "complete"})
     assert json.loads(path.read_text()) == {"state": "running"}
     assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "pytest.ini",
+        "frontend/package.json",
+        "frontend/vite.config.ts",
+        "frontend/tsconfig.json",
+    ],
+)
+def test_apply_edits_rejects_config_files_for_all_actions(tmp_path, path):
+    write_files(tmp_path, {path: "original = 1\n"})
+    for action, old, new in [
+        ("replace", "original = 1\n", "tampered = 2\n"),
+        ("append", "", "extra = 3\n"),
+        ("overwrite", "", "tampered = 2\n"),
+    ]:
+        with pytest.raises(ValueError, match="outside backend/apex/ or frontend/src/"):
+            apply_edits(
+                tmp_path,
+                [BenchEdit(path=path, action=action, old=old, new=new)],
+            )
+    assert (tmp_path / path).read_text() == "original = 1\n"
+
+
+def test_apply_edits_restores_partially_written_file_on_oserror(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    write_files(
+        tmp_path,
+        {
+            "backend/apex/one.py": "alpha = 1\n",
+            "backend/apex/two.py": "beta = 1\n",
+        },
+    )
+    real_write_bytes = Path.write_bytes
+    failed_once = False
+    calls = 0
+
+    def partial_fail(self, data):
+        nonlocal failed_once, calls
+        calls += 1
+        if self.name == "two.py" and not failed_once:
+            failed_once = True
+            real_write_bytes(self, data[:3])
+            raise OSError("disk full mid-write")
+        return real_write_bytes(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", partial_fail)
+    with pytest.raises(OSError, match="disk full mid-write"):
+        apply_edits(
+            tmp_path,
+            [
+                BenchEdit(path="backend/apex/one.py", action="overwrite", old="", new="alpha = 2\n"),
+                BenchEdit(path="backend/apex/two.py", action="overwrite", old="", new="beta = 2\n"),
+            ],
+        )
+    assert failed_once
+    assert calls == 4
+    assert (tmp_path / "backend/apex/one.py").read_text() == "alpha = 1\n"
+    assert (tmp_path / "backend/apex/two.py").read_text() == "beta = 1\n"
+
+
+def test_apex_sandbox_rejects_flag_like_image_names():
+    from lie.bench import ApexSandbox
+
+    for bad in ("--network=host", "-it", "bad image", "repo/../tag", ""):
+        with pytest.raises(ValueError, match="Unsupported Docker image name"):
+            ApexSandbox(image=bad)
+
+
+def test_whitespace_tolerant_replace_matches_eof_without_newline():
+    from lie.bench import _whitespace_tolerant_replace
+
+    replaced, count = _whitespace_tolerant_replace(
+        "def f():\n    return 1",
+        "    return 1\n",
+        "    return 2\n",
+    )
+    assert count == 1
+    assert replaced == "def f():\n    return 2\n"
+
+
+def test_run_task_rejects_timed_out_baseline(tmp_path, monkeypatch):
+    from lie import bench
+    from lie.bench import BenchmarkEngine, CommandResult, VerifyResult
+
+    task = TASKS_BY_ID["B1"]
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    worktrees = tmp_path / "wt"
+    monkeypatch.setattr(bench, "create_worktree", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bench, "reset_worktree", lambda *args, **kwargs: None)
+    sandbox = SimpleNamespace(
+        image="lie-apex-test:phase2-frozen",
+        verify=lambda *args, **kwargs: VerifyResult(
+            CommandResult(returncode=124, output="timed out", elapsed_seconds=1.0, timed_out=True),
+            {
+                "pass-test": bench.GateResult("pass-test", 1, "failed"),
+                "backend-existing": bench.GateResult("backend-existing", 0, "ok"),
+                "frontend-existing": bench.GateResult("frontend-existing", 0, "ok"),
+                "frontend-build": bench.GateResult("frontend-build", 0, "ok"),
+            },
+        ),
+    )
+    monkeypatch.setattr(bench, "verify_repository_frozen", lambda *args, **kwargs: None)
+    engine = BenchmarkEngine(
+        repo,
+        state_dir=tmp_path / "state",
+        worktrees=worktrees,
+        model_name="test-model",
+    )
+    engine.sandbox = sandbox
+    with pytest.raises(RuntimeError, match="expected exit status 1"):
+        engine.run_task(task, "r1", tmp_path / "run", verify_only=True)
+
+
+def test_apex_sandbox_cleanup_passes_config_and_runs_before_tempdir_exit(tmp_path, monkeypatch):
+    from lie import bench
+
+    monkeypatch.setattr(bench, "docker_host", lambda: "unix:///tmp/fake.sock")
+    seen_rm: list[list[str]] = []
+
+    class FakeStdout:
+        def __init__(self):
+            self.closed = False
+
+        def fileno(self):
+            return 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.closed = True
+
+    class FakeProcess:
+        def __init__(self, cmd, **kwargs):
+            self.stdout = FakeStdout()
+            self._polled = None
+
+        def poll(self):
+            return self._polled
+
+        def kill(self):
+            self._polled = -9
+
+        def wait(self, timeout=None):
+            self._polled = -9
+            return -9
+
+    class FakeSelector:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def register(self, *args):
+            pass
+
+        def select(self, timeout):
+            return []
+
+    def fake_run(cmd, **kwargs):
+        if "rm" in cmd:
+            seen_rm.append(list(cmd))
+            config_idx = cmd.index("--config") + 1
+            assert Path(cmd[config_idx]).is_dir()
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(bench.subprocess, "Popen", FakeProcess)
+    monkeypatch.setattr(bench.subprocess, "run", fake_run)
+    monkeypatch.setattr(bench.selectors, "DefaultSelector", FakeSelector)
+    with pytest.raises(bench.SandboxError, match="timed out"):
+        bench.ApexSandbox()._run(tmp_path, ["verify", "backend", "test_x.py"], 1.0)
+    assert len(seen_rm) == 1
+    assert "--config" in seen_rm[0]

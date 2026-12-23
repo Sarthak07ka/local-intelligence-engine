@@ -13,10 +13,16 @@ from __future__ import annotations
 import argparse
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from lie.sandbox import docker_host  # noqa: E402
+
 DOCKER_DIR = ROOT / "docker" / "apex-test"
 BASE_IMAGE = (
     "python:3.12-slim@sha256:"
@@ -31,49 +37,6 @@ def git_show(repo: Path, revision: str, path: str) -> bytes:
     return subprocess.check_output(
         ["git", "-C", str(repo), "show", f"{revision}:{path}"]
     )
-
-
-def docker_host() -> str | None:
-    """Resolve a local unix Docker socket without trusting remote endpoints."""
-    import os
-
-    configured = os.environ.get("DOCKER_HOST", "")
-    if configured.startswith("unix://"):
-        return configured
-    default = "/var/run/docker.sock"
-    if Path(default).is_socket():
-        return "unix://" + default
-    attempts = [None]
-    if "DOCKER_CONFIG" in os.environ:
-        stripped = dict(os.environ)
-        stripped.pop("DOCKER_CONFIG", None)
-        attempts.append(stripped)
-    for env in attempts:
-        try:
-            probe = subprocess.run(
-                [
-                    "docker",
-                    "context",
-                    "inspect",
-                    "--format",
-                    "{{.Endpoints.docker.Host}}",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=8,
-                check=False,
-                env=env,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        host = probe.stdout.strip()
-        if (
-            probe.returncode == 0
-            and host.startswith("unix://")
-            and Path(host[7:]).is_socket()
-        ):
-            return host
-    return None
 
 
 def stage_context(apex: Path, revision: str) -> Path:

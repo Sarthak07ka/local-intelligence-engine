@@ -155,6 +155,8 @@ class DockerSandbox:
             for key, value in os.environ.items()
             if key in {"PATH", "LANG", "LC_ALL", "TMPDIR"}
         }
+        completed = False
+        process: subprocess.Popen[bytes] | None = None
         try:
             with tempfile.TemporaryFile() as output:
                 # Bound output written by the host Docker client too.
@@ -185,6 +187,7 @@ class DockerSandbox:
                                 raise SandboxError(
                                     f"Docker execution failed (exit {code}). Check the daemon and local image."
                                 )
+                            completed = True
                             return TestResult(code, log, time.monotonic() - start)
                         if output.tell() + len(data) > 64 * 1024:
                             raise SandboxError("Docker command exceeded output limit")
@@ -195,9 +198,10 @@ class DockerSandbox:
         except subprocess.TimeoutExpired:
             raise SandboxError("Docker command timed out") from None
         finally:
-            if "process" in locals() and process.poll() is None:
+            if process is not None and process.poll() is None:
                 process.kill()
                 process.wait()
+            if process is not None and not completed:
                 try:
                     subprocess.run(
                         client + ["rm", "-f", name],

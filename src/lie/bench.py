@@ -308,6 +308,8 @@ def clip_text(text: str, limit: int) -> str:
 class ApexSandbox:
     """Runs the fixed in-image verification gates against a worktree."""
 
+    _IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@+-]{0,511}$")
+
     def __init__(
         self,
         image: str = DEFAULT_IMAGE,
@@ -317,6 +319,13 @@ class ApexSandbox:
         memory: str = "2500m",
         tmpfs_work: str = "640m",
     ) -> None:
+        if (
+            not isinstance(image, str)
+            or not self._IMAGE_RE.fullmatch(image)
+            or ".." in image
+            or "//" in image
+        ):
+            raise ValueError("Unsupported Docker image name")
         self.image = image
         self.verify_timeout = verify_timeout
         self.output_limit = output_limit
@@ -407,65 +416,65 @@ class ApexSandbox:
         try:
             with tempfile.TemporaryDirectory(prefix="lie-bench-docker-") as config:
                 command[2] = config
-                process = subprocess.Popen(
-                    command,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    env=environment,
-                )
-                assert process.stdout is not None
-                deadline = start + timeout + 20
-                output = bytearray()
-                with process.stdout, selectors.DefaultSelector() as selector:
-                    selector.register(process.stdout, selectors.EVENT_READ)
-                    while True:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            failed_cleanup = True
-                            raise SandboxError("Docker command timed out")
-                        if not selector.select(remaining):
-                            failed_cleanup = True
-                            raise SandboxError("Docker command timed out")
-                        data = os.read(process.stdout.fileno(), 65536)
-                        if not data:
-                            break
-                        output.extend(data)
-                        if len(output) > self.output_limit:
-                            failed_cleanup = True
-                            raise SandboxError("Docker command exceeded output limit")
-                remaining = max(0.1, deadline - time.monotonic())
-                code = process.wait(timeout=remaining)
-                finished = True
-                elapsed = time.monotonic() - start
-                log = redact_output(output.decode(errors="replace"))
-                if code in (125, 126, 127) or code < 0:
-                    raise SandboxError(
-                        f"Docker execution failed (exit {code}). "
-                        f"Check the daemon and local image.\n{clip_text(log, 2000)}"
+                try:
+                    process = subprocess.Popen(
+                        command,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        env=environment,
                     )
-                return CommandResult(code, log, elapsed, timed_out=(code == 124))
+                    assert process.stdout is not None
+                    deadline = start + timeout + 20
+                    output = bytearray()
+                    with process.stdout, selectors.DefaultSelector() as selector:
+                        selector.register(process.stdout, selectors.EVENT_READ)
+                        while True:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                failed_cleanup = True
+                                raise SandboxError("Docker command timed out")
+                            if not selector.select(remaining):
+                                failed_cleanup = True
+                                raise SandboxError("Docker command timed out")
+                            data = os.read(process.stdout.fileno(), 65536)
+                            if not data:
+                                break
+                            output.extend(data)
+                            if len(output) > self.output_limit:
+                                failed_cleanup = True
+                                raise SandboxError("Docker command exceeded output limit")
+                    remaining = max(0.1, deadline - time.monotonic())
+                    code = process.wait(timeout=remaining)
+                    finished = True
+                    elapsed = time.monotonic() - start
+                    log = redact_output(output.decode(errors="replace"))
+                    if code in (125, 126, 127) or code < 0:
+                        raise SandboxError(
+                            f"Docker execution failed (exit {code}). "
+                            f"Check the daemon and local image.\n{clip_text(log, 2000)}"
+                        )
+                    return CommandResult(code, log, elapsed, timed_out=(code == 124))
+                finally:
+                    if process is not None and process.poll() is None:
+                        process.kill()
+                        process.wait()
+                        failed_cleanup = True
+                    if process is not None and (failed_cleanup or not finished):
+                        # Remove a container left behind by an aborted client; --rm normally handles it.
+                        try:
+                            subprocess.run(
+                                ["docker", "--config", config, "--host", host, "rm", "-f", name],
+                                env=environment,
+                                capture_output=True,
+                                timeout=8,
+                                check=False,
+                            )
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
         except FileNotFoundError:
             raise SandboxError("Docker CLI is unavailable") from None
         except subprocess.TimeoutExpired:
-            failed_cleanup = True
             raise SandboxError("Docker command timed out") from None
-        finally:
-            if process is not None and process.poll() is None:
-                process.kill()
-                process.wait()
-                failed_cleanup = True
-            if process is not None and failed_cleanup and not finished:
-                # Remove a container left behind by a killed client; --rm normally handles it.
-                try:
-                    subprocess.run(
-                        ["docker", "--host", host, "rm", "-f", name],
-                        env=environment,
-                        capture_output=True,
-                        timeout=8,
-                        check=False,
-                    )
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
 
 
 # ---------------------------------------------------------------------------
@@ -701,6 +710,10 @@ def _reject_protected_path(relative: str) -> None:
         raise ValueError(f"Edits to dependency, build, data, or hidden paths are forbidden: {relative}")
     if any(part.startswith(".") for part in parts):
         raise ValueError(f"Edits to hidden paths are forbidden: {relative}")
+    if not _create_allowed(relative):
+        raise ValueError(
+            f"Edits outside backend/apex/ or frontend/src/ are forbidden: {relative}"
+        )
 
 
 def _create_allowed(relative: str) -> bool:
@@ -759,7 +772,7 @@ def _whitespace_tolerant_replace(
             actual_indent = prefix
             start = line_start
         if trailing_newline:
-            ending = re.match(r"[ \t]*\r?\n", existing[end:])
+            ending = re.match(r"(?:[ \t]*\r?\n|\Z)", existing[end:])
             if not ending:
                 continue
             end += ending.end()
@@ -882,8 +895,8 @@ def apply_edits(root: Path, edits: list[BenchEdit]) -> list[str]:
                 else None
             )
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(working[relative].encode("utf-8"))
             written.append((target, original_bytes))
+            target.write_bytes(working[relative].encode("utf-8"))
     except OSError:
         for target, original_bytes in reversed(written):
             try:
@@ -961,6 +974,9 @@ def commit_worktree(worktree: Path, message: str) -> str:
         if name in PROTECTED_TESTS or is_test_path(name):
             _git(worktree, "reset", "-q")
             raise ValueError(f"Refusing to commit test file change: {name}")
+        if not _create_allowed(name):
+            _git(worktree, "reset", "-q")
+            raise ValueError(f"Refusing to commit change outside backend/apex/ or frontend/src/: {name}")
     _git(worktree, "commit", "-q", "-m", message)
     return _git(worktree, "rev-parse", "HEAD").stdout.strip()
 
@@ -1164,6 +1180,11 @@ class BenchmarkEngine:
         try:
             baseline = self.verify_baseline(task, task_dir, events_path, worktree=worktree)
             summary["baseline"] = baseline
+            if baseline.get("timed_out") or baseline.get("returncode") != 1:
+                raise RuntimeError(
+                    f"Baseline command did not complete with expected exit status 1 for {task.id} "
+                    f"(returncode={baseline.get('returncode')}, timed_out={baseline.get('timed_out')}); refusing to score"
+                )
             if not baseline["pass_test_failed_before_fix"]:
                 raise RuntimeError(
                     f"Baseline pass test did not fail for {task.id}; refusing to score"
