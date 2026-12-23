@@ -11,6 +11,7 @@ from typing import Protocol
 from .debugger import diagnose, patch_identity, test_count, test_outcomes
 from .gateway import LocalGateway
 from .model import Model
+from .remote import RemoteModel
 from .retrieval import search
 from .sandbox import TestResult, redact_output
 from .store import RECOVERABLE, Journal
@@ -78,6 +79,8 @@ class Runtime:
                 return run_id, False
 
     def resume(self, run_id: str) -> tuple[str, bool]:
+        if isinstance(self.model, RemoteModel):
+            raise ValueError("Recover hosted runs with a local adapter")
         root = self.state / run_id
         with run_lock(root):
             history = self.journal.history(run_id)
@@ -140,7 +143,9 @@ class Runtime:
             error=redact_output(str(error))[:2000],
             error_type=type(error).__name__,
             provider_attempts=(
-                self.model.last_attempts if isinstance(self.model, LocalGateway) else []
+                self.model.last_attempts
+                if isinstance(self.model, (LocalGateway, RemoteModel))
+                else []
             ),
         )
 
@@ -227,7 +232,7 @@ class Runtime:
                     hypothesis=redact_output(proposal.hypothesis),
                     provider_attempts=(
                         self.model.last_attempts
-                        if isinstance(self.model, LocalGateway)
+                        if isinstance(self.model, (LocalGateway, RemoteModel))
                         else []
                     ),
                 )

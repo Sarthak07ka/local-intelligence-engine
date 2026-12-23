@@ -12,6 +12,7 @@ from .artifacts import approve, verified_patch
 from .duplicate import duplicate_repository
 from .gateway import LocalGateway
 from .model import FixtureModel
+from .remote import RemoteConfig, RemoteModel
 from .retrieval import search
 from .runtime import Runtime
 from .sandbox import DockerSandbox, redact_output
@@ -38,6 +39,7 @@ def main() -> int:
             action="append",
             help="Repeat to configure local fallbacks",
         )
+        model.add_argument("--remote-config", type=Path)
         run.add_argument("--attempts", type=int, choices=range(1, 6), default=5)
     for command in ("history", "diff", "approve", "cancel"):
         detail = commands.add_parser(command)
@@ -123,11 +125,12 @@ def main() -> int:
         parser.error("Invalid run ID")
     if args.command in {"run", "debug", "resume"}:
         try:
-            model = (
-                FixtureModel()
-                if args.fixture_model
-                else LocalGateway(args.ollama_model)
-            )
+            if args.fixture_model:
+                model = FixtureModel()
+            elif args.remote_config:
+                model = RemoteModel(RemoteConfig.load(args.remote_config))
+            else:
+                model = LocalGateway(args.ollama_model)
             runtime = Runtime(args.state, model, DockerSandbox())
             if args.command == "resume":
                 run_id, verified = runtime.resume(args.run_id)
