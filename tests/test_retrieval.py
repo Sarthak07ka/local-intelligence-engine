@@ -493,3 +493,12 @@ def test_typescript_search_returns_qualified_tree_sitter_symbols():
     )
     hits = search({"calculator.ts": code}, "add")
     assert any(hit.symbol == "Calculator.add" and hit.start == 2 for hit in hits)
+
+
+def test_exact_symbol_precedes_nested_mentions_in_both_indexes(tmp_path):
+    source = "export function MainPanel() {\n  const open = () => 'MainPanel';\n  return open();\n}\n"
+    files = {"main.ts": source}
+    index = RepositoryIndex(tmp_path / "repository.sqlite")
+    index.sync(files)
+    assert search(files, "MainPanel", 1)[0].symbol == "MainPanel"
+    assert index.query("MainPanel", 1)[0].symbol == "MainPanel"

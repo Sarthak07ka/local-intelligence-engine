@@ -73,6 +73,7 @@ _SELECT_CHUNKS_SQL = """
     FROM chunks
     WHERE chunks MATCH ?
     ORDER BY
+        CASE WHEN lower(raw_symbol) = ? THEN 0 ELSE 1 END,
         bm25(chunks, 1.5, 5.0, 2.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0) ASC,
         path ASC,
         start ASC,
@@ -331,9 +332,11 @@ def _insert_chunks(db: sqlite3.Connection, entries: list[tuple[Hit, str]]) -> No
 
 
 def _query_chunks(
-    db: sqlite3.Connection, match_expr: str, limit: int
+    db: sqlite3.Connection, match_expr: str, limit: int, query: str
 ) -> list[tuple[str, int, int, str, str | None, str]]:
-    return db.execute(_SELECT_CHUNKS_SQL, (match_expr, limit)).fetchall()
+    return db.execute(
+        _SELECT_CHUNKS_SQL, (match_expr, query.strip().lower(), limit)
+    ).fetchall()
 
 
 def _collect_chunks(files: Mapping[str, str]) -> list[Hit]:
@@ -382,7 +385,7 @@ def search(files: dict[str, str], query: str, limit: int = 8) -> list[Hit]:
     with closing(sqlite3.connect(":memory:")) as db:
         db.execute(_CREATE_CHUNKS_SQL)
         _insert_chunks(db, [(hit, "") for hit in chunks])
-        rows = _query_chunks(db, match_expr, effective_limit)
+        rows = _query_chunks(db, match_expr, effective_limit, query)
 
     return [
         Hit(path=path, start=start, end=end, text=text, symbol=raw_symbol)
@@ -534,7 +537,7 @@ class RepositoryIndex:
 
         match_expr, effective_limit = prepared
         with self._connect() as db:
-            rows = _query_chunks(db, match_expr, effective_limit)
+            rows = _query_chunks(db, match_expr, effective_limit, query)
 
         return [
             IndexedHit(
