@@ -1,0 +1,1068 @@
+import hashlib
+import re
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from pydantic import ValidationError
+
+from lie.bench import (
+    DEFAULT_APEX,
+    PROTECTED_TESTS,
+    TASKS,
+    TASKS_BY_ID,
+    BenchEdit,
+    BenchProposal,
+    BenchTask,
+    CommandResult,
+    GateResult,
+    VerifyResult,
+    apply_edits,
+    build_prompt,
+    check_protected_tests,
+    clip_text,
+    format_duration,
+    format_failure_for_prompt,
+    format_file_block,
+    parse_gates,
+    parse_task_ids,
+    render_run_report,
+    run_benchmark,
+    verify_repository_frozen,
+)
+from lie.bench_context import (
+    MAX_FILE_BYTES,
+    ContextError,
+    _route_hits,
+    _route_pattern_matches,
+    _test_urls,
+    failure_highlights,
+    format_read_summary,
+    read_verified,
+    referenced_files,
+    repository_inventory,
+    safe_relpath,
+    select_context,
+)
+
+GOAL = (
+    "Delete a gadget from the gadget store: mark the gadget deleted, update the "
+    "gadget ledger, audit the deletion, keep the summary honest, and return "
+    "not-found for an unknown gadget."
+)
+PASS_TEST = "backend/tests/test_bench_x.py"
+
+
+def write_files(root: Path, files: dict[str, str | bytes]) -> None:
+    for relative, content in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        else:
+            path.write_text(content, encoding="utf-8")
+
+
+def _store_source() -> str:
+    first_chunk = [
+        f'PAD_LINE_{index:03d} = "unrelated filler content padding {index:03d}"\n'
+        for index in range(80)
+    ]
+    second_chunk = [
+        "class Store:\n",
+        '    """Store gadgets and keep the gadget ledger honest."""\n',
+        "    def __init__(self):\n",
+        "        self.ledger = {}\n",
+        "    def delete_gadget(self, gadget_id: str) -> None:\n",
+        '        """Delete a gadget from the store and mark it deleted."""\n',
+        "        self.update_ledger(gadget_id)\n",
+        '        self.audit("deletion", gadget_id)\n',
+        "        self.mark_deleted(gadget_id)\n",
+        "    def update_ledger(self, gadget_id: str) -> None:\n",
+        '        """Update the gadget ledger summary."""\n',
+        '        self.ledger[gadget_id] = "deleted"\n',
+        "    def mark_deleted(self, gadget_id: str) -> None:\n",
+        '        """Mark a gadget deleted in the store."""\n',
+        '        self.ledger[gadget_id] = "deleted"\n',
+        "    def audit(self, action: str, gadget_id: str) -> None:\n",
+        '        """Audit the deletion of a gadget."""\n',
+        "        self.last_audit = (action, gadget_id)\n",
+    ] + [
+        f'    # gadget store padding row {index:03d} "keep audit honest"\n'
+        for index in range(19, 81)
+    ]
+    third_chunk = ['ZZZ_UNIQUE_FILLER_MARKER = "never_shown"\n'] + [
+        f'AFTER_LINE_{index:03d} = "unrelated trailing filler padding {index:03d}"\n'
+        for index in range(1, 80)
+    ]
+    return "".join(first_chunk + second_chunk + third_chunk)
+
+
+@pytest.fixture
+def apexish_repo(tmp_path: Path) -> Path:
+    files: dict[str, str] = {
+        PASS_TEST: (
+            "from apex.api import main\n"
+            "\n"
+            "def test_delete_gadget(client):\n"
+            '    response = client.delete("/api/v1/gadgets/g1")\n'
+            "    assert response.status_code == 200\n"
+        ),
+        "backend/apex/api/main.py": (
+            "from apex.api.routers import feature\n"
+            "from apex.db.store import Store\n"
+            "\n"
+            "def create_app():\n"
+            "    return feature.router\n"
+        ),
+        "backend/apex/api/routers/feature.py": (
+            "from fastapi import APIRouter\n"
+            "from apex.db.store import Store\n"
+            "\n"
+            'router = APIRouter(prefix="/api/v1/gadgets")\n'
+            "\n"
+            '@router.delete("/{gadget_id}")\n'
+            "def delete_gadget(gadget_id: str):\n"
+            "    return Store().delete_gadget(gadget_id)\n"
+        ),
+        "backend/apex/db/store.py": _store_source(),
+        "backend/apex/noise.py": "x = 1\n",
+        "backend/tests/test_other.py": "def test_other():\n    pass\n",
+        "docs/guide.md": "# Guide\n",
+        "backend/apex/__init__.py": "",
+        "frontend/src/other.ts": "export const other = 1;\n",
+    }
+    write_files(tmp_path, files)
+    return tmp_path
+
+
+# ---------------------------------------------------------------------------
+# Verified chunked reading and context selection
+# ---------------------------------------------------------------------------
+
+
+def test_read_verified_chunks_hashes_and_report(tmp_path):
+    text = "".join(f"line_{index} = {index}\n" for index in range(1, 201))
+    (tmp_path / "sample.py").write_text(text)
+    record = read_verified(tmp_path, "sample.py", chunk_lines=80)
+
+    assert record.coverage == 1.0
+    assert record.lines == 200
+    assert record.bytes == len(text.encode("utf-8"))
+    assert record.chunks == 3
+    assert record.sha256 == hashlib.sha256(text.encode("utf-8")).hexdigest()
+    assert [chunk.start_line for chunk in record.chunk_records] == [1, 81, 161]
+    assert [chunk.line_count for chunk in record.chunk_records] == [80, 80, 40]
+    lines = text.splitlines(keepends=True)
+    expected = [
+        hashlib.sha256("".join(lines[index : index + 80]).encode("utf-8")).hexdigest()
+        for index in (0, 80, 160)
+    ]
+    assert [chunk.sha256 for chunk in record.chunk_records] == expected
+    assert sum(chunk.bytes for chunk in record.chunk_records) == record.bytes
+    assert record.excerpted is False
+    assert record.prompt_text() == text
+
+    report = record.to_report()
+    assert report["coverage"] == 1.0
+    assert report["excerpted"] is False
+    assert report["shown_chunks"] is None
+    assert report["shown_ranges"] == [{"start_line": 1, "end_line": 200}]
+    assert report["prompt_chars"] == len(text)
+    assert report["chunk_hashes"] == expected
+
+
+def test_excerpted_record_prompt_uses_markers_and_reports_ranges(tmp_path):
+    text = "".join(f"line_{index} = {index}\n" for index in range(1, 201))
+    (tmp_path / "sample.py").write_text(text)
+    record = read_verified(tmp_path, "sample.py", chunk_lines=80)
+    excerpt = replace(record, shown_chunks=(1,))
+
+    assert excerpt.excerpted is True
+    assert excerpt.coverage == 1.0
+    assert excerpt.shown_ranges() == [(81, 160)]
+    shown = excerpt.prompt_text()
+    assert shown.startswith("----- excerpt: lines 81-160 of 200")
+    assert "(markers are not file content)" in shown
+    assert "line_81 = 81\n" in shown
+    assert "line_1 = 1\n" not in shown
+    assert "line_200 = 200\n" not in shown
+
+    report = excerpt.to_report()
+    assert report["excerpted"] is True
+    assert report["shown_chunks"] == [1]
+    assert report["shown_ranges"] == [{"start_line": 81, "end_line": 160}]
+    assert report["prompt_chars"] == len(shown)
+    assert report["coverage"] == 1.0
+    assert report["sha256"] == record.sha256
+    assert isinstance(report, dict)
+
+
+@pytest.mark.parametrize("relative", ["../escape.py", "/abs.py", "a\\b.py", "", "a\nb.py"])
+def test_safe_relpath_rejects_unsupported_paths(relative):
+    with pytest.raises(ContextError, match="Unsupported path"):
+        safe_relpath(relative)
+
+
+def test_read_verified_rejects_bad_files(tmp_path):
+    (tmp_path / "ok.py").write_text("ok = 1\n")
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "link.py").symlink_to(tmp_path / "ok.py")
+    (tmp_path / "big.py").write_bytes(b"x" * (MAX_FILE_BYTES + 1))
+    (tmp_path / "binary.py").write_bytes(b"\xff\xfe\x00")
+    (tmp_path / "latin.py").write_bytes("caf\xe9\n".encode("latin-1"))
+
+    with pytest.raises(ContextError, match="Not a regular file"):
+        read_verified(tmp_path, "dir")
+    with pytest.raises(ContextError, match="Could not read"):
+        read_verified(tmp_path, "link.py")
+    with pytest.raises(ContextError, match="exceeds size limit"):
+        read_verified(tmp_path, "big.py")
+    with pytest.raises(ContextError, match="not valid UTF-8"):
+        read_verified(tmp_path, "latin.py")
+    with pytest.raises(ContextError, match="Chunk size"):
+        read_verified(tmp_path, "ok.py", chunk_lines=5)
+    with pytest.raises(ContextError, match="Chunk size"):
+        read_verified(tmp_path, "ok.py", chunk_lines=500)
+
+
+def test_repository_inventory_reports_every_skipped_entry(tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside\n")
+    repo = tmp_path / "repo"
+    write_files(
+        repo,
+        {
+            "src/app.py": "print(1)\n",
+            ".git/config": "[core]\n",
+            "node_modules/pkg/index.js": "x\n",
+            "src/data/blob.py": "x\n",
+            "src/.hidden_dir/x.py": "x\n",
+            "src/.hidden.py": "x\n",
+            "src/link.py": "placeholder\n",
+            "src/pic.png": b"\x89PNG\r\n",
+            "src/unknown.xyz": "hello\n",
+            "src/embedded_null.py": b"x = 1\x00\n",
+            "src/big.py": b"#" * (MAX_FILE_BYTES + 1),
+            "src/latin.py": b"\xe9\n",
+        },
+    )
+    (repo / "src" / "link.py").unlink()
+    (repo / "src" / "link.py").symlink_to(outside)
+
+    readable, skipped = repository_inventory(repo)
+    assert readable == {"src/app.py": "print(1)\n"}
+    reasons = {record.path: record.reason for record in skipped}
+    assert reasons[".git/"] == "excluded directory"
+    assert reasons["node_modules/"] == "excluded directory"
+    assert reasons["src/data/"] == "excluded directory"
+    assert reasons["src/.hidden_dir/"] == "hidden directory"
+    assert reasons["src/.hidden.py"] == "hidden file"
+    assert reasons["src/link.py"] == "symlink"
+    assert reasons["src/pic.png"] == "binary or unsupported type"
+    assert reasons["src/unknown.xyz"] == "unsupported type"
+    assert reasons["src/embedded_null.py"] == "binary content"
+    assert reasons["src/big.py"] == "exceeds single-file size limit"
+    assert reasons["src/latin.py"] == "non UTF-8 text"
+    assert set(reasons) == {
+        ".git/",
+        "node_modules/",
+        "src/data/",
+        "src/.hidden_dir/",
+        "src/.hidden.py",
+        "src/link.py",
+        "src/pic.png",
+        "src/unknown.xyz",
+        "src/embedded_null.py",
+        "src/big.py",
+        "src/latin.py",
+    }
+
+
+def test_referenced_files_resolves_python_and_typescript():
+    available = {
+        "backend/apex/api/main.py",
+        "backend/apex/db/store.py",
+        "frontend/src/api/client.ts",
+        "frontend/src/utils/queryCsv.ts",
+    }
+    found, missing = referenced_files(
+        "backend/tests/test_x.py",
+        "from apex.api import main\n"
+        "from apex.db import store\n"
+        "from apex.missing import thing\n",
+        available,
+    )
+    assert found == ["backend/apex/api/main.py", "backend/apex/db/store.py"]
+    assert missing == ["module apex.missing"]
+
+    found, missing = referenced_files(
+        "frontend/src/api/client.test.ts",
+        'import { apiGet } from "./client";\n'
+        'import nope from "./missing";\n'
+        'const entry = "/src/utils/queryCsv.ts";\n'
+        'const literal = "frontend/src/api/client.ts";\n',
+        available,
+    )
+    assert "frontend/src/api/client.ts" in found
+    assert "frontend/src/utils/queryCsv.ts" in found
+    assert missing == ["./missing"]
+
+
+def test_route_matching_and_test_urls():
+    assert _test_urls('client.get("/api/v1/a/b?x=1")') == {"/api/v1/a/b"}
+    assert _test_urls('f"/api/v1/a/{item_id}/ack"') == {"/api/v1/a/"}
+    assert _route_pattern_matches("/api/v1/a/{id}", "/api/v1/a/123")
+    assert not _route_pattern_matches("/api/v1/a/{id}", "/api/v1/a/123/ack")
+    files = {
+        "backend/apex/routers/things.py": (
+            'router = APIRouter(prefix="/api/v1/things")\n'
+            '@router.delete("/{thing_id}")\n'
+            "def remove():\n"
+            "    pass\n"
+        ),
+        "backend/apex/routers/other.py": "router = APIRouter()\n",
+        "backend/tests/test_things.py": 'client.delete("/api/v1/things/1")\n',
+    }
+    hits = _route_hits(files, {"/api/v1/things/1"})
+    assert hits == {"backend/apex/routers/things.py": {"/api/v1/things/1"}}
+
+
+def test_select_context_reads_references_routes_and_excerpts(apexish_repo):
+    result = select_context(
+        apexish_repo,
+        goal=GOAL,
+        pass_test=PASS_TEST,
+        max_chars=42_000,
+    )
+    paths = [record.path for record in result.records]
+    assert paths[0] == PASS_TEST
+    assert "backend/apex/api/main.py" in paths
+    assert "backend/apex/api/routers/feature.py" in paths
+    assert "backend/apex/db/store.py" in paths
+    assert "backend/apex/noise.py" not in paths
+    assert "frontend/src/other.ts" not in paths
+    assert "backend/tests/test_other.py" not in paths
+    assert all(record.coverage == 1.0 for record in result.records)
+
+    store = next(
+        record for record in result.records if record.path == "backend/apex/db/store.py"
+    )
+    assert store.excerpted is True
+    assert store.bytes > 6_000
+    assert store.chunks > 1
+    shown_lines = store.prompt_text()
+    assert "----- excerpt: lines " in shown_lines
+    assert "(markers are not file content)" in shown_lines
+    assert "delete_gadget" in shown_lines
+    assert "ZZZ_UNIQUE_FILLER_MARKER" not in shown_lines
+    assert 1 in store.shown_chunks
+    assert 2 not in store.shown_chunks
+
+    report = result.to_report()
+    assert report["coverage_verified"] is True
+    assert report["prompt_total_chars"] == sum(
+        len(record.prompt_text()) for record in result.records
+    )
+    assert report["prompt_total_chars"] == result.total_prompt_chars
+    assert report["read_total_bytes"] == sum(record.bytes for record in result.records)
+    assert report["read_total_chunks"] == sum(record.chunks for record in result.records)
+
+    by_path = {item["path"]: item for item in report["read"]}
+    assert by_path[PASS_TEST]["shown_ranges"] == [
+        {"start_line": 1, "end_line": len((apexish_repo / PASS_TEST).read_text().splitlines())}
+    ]
+    assert by_path["backend/apex/db/store.py"]["excerpted"] is True
+    assert by_path["backend/apex/db/store.py"]["shown_ranges"]
+    assert by_path["backend/apex/db/store.py"]["prompt_chars"] == len(shown_lines)
+
+    skipped = {item["path"]: item["reason"] for item in report["skipped"]}
+    assert skipped["backend/apex/noise.py"] == "not relevant to task"
+    assert skipped["backend/tests/test_other.py"] == "other test file"
+    assert skipped["docs/guide.md"] == "outside task source scope"
+    assert skipped["backend/apex/__init__.py"] == "package init filler"
+    assert report["skipped_counts"]["other test file"] == 1
+    assert any("shown=excerpt lines" in line for line in report["summary"])
+    assert any(
+        line.startswith("  SKIPPED 1 (other test file)") for line in report["summary"]
+    )
+    assert format_read_summary(report) == "\n".join(report["summary"])
+
+
+def test_select_context_frontend_resolves_relative_imports(tmp_path):
+    pass_test = "frontend/src/api/client.benchmark.test.ts"
+    write_files(
+        tmp_path,
+        {
+            pass_test: (
+                'import { apiGet, getLiveWsUrl } from "./client";\n'
+                "export function check() {\n"
+                '  return [apiGet("/research/findings"), getLiveWsUrl()];\n'
+                "}\n"
+            ),
+            "frontend/src/api/client.ts": (
+                "const API_URL = import.meta.env.VITE_API_URL;\n"
+                "export function apiGet(path: string) {\n"
+                "  return fetch(`${API_URL}${path}`);\n"
+                "}\n"
+                "export function getLiveWsUrl() {\n"
+                "  return `${API_URL.replace(/^http/, 'ws')}/live/ws`;\n"
+                "}\n"
+            ),
+            "frontend/src/other.ts": "export const other = 1;\n",
+            "backend/apex/noise.py": "x = 1\n",
+        },
+    )
+    goal = "Normalize a trailing slash in VITE_API_URL for apiGet and getLiveWsUrl."
+    result = select_context(
+        tmp_path,
+        goal=goal,
+        pass_test=pass_test,
+        max_chars=42_000,
+    )
+    assert [record.path for record in result.records] == [
+        pass_test,
+        "frontend/src/api/client.ts",
+    ]
+    skipped = {record.path: record.reason for record in result.skipped}
+    assert skipped["frontend/src/other.ts"] == "not relevant to task"
+    assert skipped["backend/apex/noise.py"] == "not relevant to task"
+
+
+def test_select_context_budget_skip_and_validation(tmp_path):
+    pass_test = "backend/tests/test_bench_budget.py"
+    write_files(
+        tmp_path,
+        {
+            pass_test: "from apex.api import main\n",
+            "backend/apex/api/main.py": 'VALUE = "0123456789"\n' * 500,
+        },
+    )
+    with pytest.raises(ContextError, match="Context budget is too small"):
+        select_context(tmp_path, goal=GOAL, pass_test=pass_test, max_chars=7_999)
+    with pytest.raises(ContextError, match="Pass test is missing"):
+        select_context(
+            tmp_path, goal=GOAL, pass_test="backend/tests/missing.py", max_chars=8_100
+        )
+
+    result = select_context(tmp_path, goal=GOAL, pass_test=pass_test, max_chars=8_100)
+    assert [record.path for record in result.records] == [pass_test]
+    skipped = {record.path: record.reason for record in result.skipped}
+    assert skipped["backend/apex/api/main.py"] == "context budget"
+
+
+def test_failure_highlights_extracts_error_lines():
+    text = (
+        "noisy header line\n"
+        "FAILED tests/test_x.py::test_delete\n"
+        "assert 2 == 3\n"
+        "some ordinary source line\n"
+        "ValueError: unknown gadget\n"
+        "unrelated footer\n"
+    )
+    highlights = failure_highlights(text)
+    assert "FAILED tests/test_x.py::test_delete" in highlights
+    assert "assert 2 == 3" in highlights
+    assert "ValueError: unknown gadget" in highlights
+    assert "some ordinary source line" not in highlights
+
+
+def test_format_failure_for_prompt_preserves_short_and_condenses_long():
+    short = "Edit application failed: matched 0 times"
+    assert format_failure_for_prompt(short) == short
+
+    long_failure = (
+        "\n".join(["ordinary noise line without keywords"] * 400)
+        + "\nAssertionError: assert 2 == 3\n"
+        + "\n".join(["more trailing noise"] * 600)
+    )
+    formatted = format_failure_for_prompt(long_failure)
+    assert len(long_failure) > 20_000
+    assert "AssertionError: assert 2 == 3" in formatted
+    assert "Key failure lines:" in formatted
+    assert "Raw output excerpt (head/tail):" in formatted
+    assert "truncated" in formatted
+    assert len(formatted) <= 6_400
+
+
+def test_format_file_block_marks_excerpts():
+    plain = format_file_block("a.py", "x = 1\n", "abcdef0123456789")
+    assert plain.startswith("===== FILE: a.py, sha256 abcdef012345 =====\n")
+    assert plain.endswith("===== END FILE: a.py =====\n")
+    assert "EXCERPT" not in plain
+
+    excerpt = format_file_block(
+        "big.py", "----- excerpt: lines 1-80 of 200 -----\nx = 1\n", "deadbeef", excerpted=True, lines=200
+    )
+    assert "EXCERPT of a verified full file (200 lines, full coverage verified)" in excerpt
+    assert excerpt.endswith("===== END FILE: big.py =====\n")
+
+
+def test_build_prompt_uses_excerpts_history_and_failure(apexish_repo):
+    task = BenchTask(
+        id="X1",
+        kind="backend",
+        title="Delete gadget",
+        slug="delete-gadget",
+        goal=GOAL,
+        pass_test=PASS_TEST,
+    )
+    context = select_context(
+        apexish_repo, goal=GOAL, pass_test=PASS_TEST, max_chars=42_000
+    )
+    prompt = build_prompt(
+        task,
+        context,
+        failure_text="AssertionError: expected 200",
+        history=["Attempt 1: edit rejected"],
+    )
+    assert GOAL in prompt
+    assert "PREVIOUS ATTEMPTS:\nAttempt 1: edit rejected" in prompt
+    assert "AssertionError: expected 200" in prompt
+    assert "===== FILE: backend/tests/test_bench_x.py" in prompt
+    assert "EXCERPT of a verified full file" in prompt
+    assert "----- excerpt: lines " in prompt
+    assert "ZZZ_UNIQUE_FILLER_MARKER" not in prompt
+    assert "===== END FILE: backend/apex/db/store.py =====" in prompt
+    assert "OUTPUT FORMAT:" in prompt
+    assert '"action": "replace"' in prompt
+
+
+# ---------------------------------------------------------------------------
+# Edit application
+# ---------------------------------------------------------------------------
+
+
+def test_apply_edits_replace_create_append_overwrite(tmp_path):
+    write_files(tmp_path, {"backend/apex/app.py": "def add(a, b):\n    return a - b\n"})
+    edits = [
+        BenchEdit(
+            path="backend/apex/app.py",
+            action="replace",
+            old="return a - b",
+            new="return a + b",
+        ),
+        BenchEdit(
+            path="backend/apex/new.py",
+            action="create",
+            old="",
+            new="VALUE = 1\n",
+        ),
+        BenchEdit(
+            path="backend/apex/log.py",
+            action="create",
+            old="",
+            new="LOG = []\n",
+        ),
+        BenchEdit(
+            path="backend/apex/log.py",
+            action="append",
+            old="",
+            new="LOG.append(1)\n",
+        ),
+        BenchEdit(
+            path="frontend/src/utils/queryCsv.ts",
+            action="create",
+            old="",
+            new="placeholder\n",
+        ),
+        BenchEdit(
+            path="frontend/src/utils/queryCsv.ts",
+            action="overwrite",
+            old="",
+            new="export function queryResultToCsv() { return ''; }\n",
+        ),
+    ]
+    changed = apply_edits(tmp_path, edits)
+    assert changed == [
+        "backend/apex/app.py",
+        "backend/apex/new.py",
+        "backend/apex/log.py",
+        "frontend/src/utils/queryCsv.ts",
+    ]
+    assert (tmp_path / "backend/apex/app.py").read_text() == (
+        "def add(a, b):\n    return a + b\n"
+    )
+    assert (tmp_path / "backend/apex/new.py").read_text() == "VALUE = 1\n"
+    assert (tmp_path / "backend/apex/log.py").read_text() == "LOG = []\nLOG.append(1)\n"
+    assert (tmp_path / "frontend/src/utils/queryCsv.ts").read_text() == (
+        "export function queryResultToCsv() { return ''; }\n"
+    )
+
+
+def test_apply_edits_sequential_on_same_file_and_newline_fallback(tmp_path):
+    write_files(tmp_path, {"backend/apex/app.py": "value = 1\nother = 2\n"})
+    changed = apply_edits(
+        tmp_path,
+        [
+            BenchEdit(
+                path="backend/apex/app.py",
+                action="replace",
+                old="value = 1\n",
+                new="value = 2\n",
+            ),
+            BenchEdit(
+                path="backend/apex/app.py",
+                action="replace",
+                old="value = 2\n",
+                new="value = 3\n",
+            ),
+            BenchEdit(
+                path="backend/apex/app.py",
+                action="replace",
+                old="other = 2\n\n",
+                new="other = 4\n",
+            ),
+        ],
+    )
+    assert changed == ["backend/apex/app.py"]
+    assert (tmp_path / "backend/apex/app.py").read_text() == (
+        "value = 3\nother = 4\n\n"
+    )
+
+
+def test_apply_edits_is_atomic(tmp_path):
+    write_files(tmp_path, {"backend/apex/app.py": "alpha = 1\n"})
+    with pytest.raises(ValueError, match="matched old text 0 times"):
+        apply_edits(
+            tmp_path,
+            [
+                BenchEdit(
+                    path="backend/apex/new.py",
+                    action="create",
+                    old="",
+                    new="CREATED = True\n",
+                ),
+                BenchEdit(
+                    path="backend/apex/app.py",
+                    action="replace",
+                    old="alpha = 1\n",
+                    new="alpha = 2\n",
+                ),
+                BenchEdit(
+                    path="backend/apex/app.py",
+                    action="replace",
+                    old="missing",
+                    new="x",
+                ),
+            ],
+        )
+    assert (tmp_path / "backend/apex/app.py").read_text() == "alpha = 1\n"
+    assert not (tmp_path / "backend/apex/new.py").exists()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "backend/tests/test_bench_b1_query_summary.py",
+        "backend/tests/test_new.py",
+        "frontend/src/api/client.benchmark.test.ts",
+        "backend/apex/.hidden.py",
+        "backend/apex/data/store.json",
+        "backend/apex/node_modules/pkg/index.js",
+        "../escape.py",
+        "/absolute.py",
+    ],
+)
+def test_apply_edits_rejects_protected_paths(tmp_path, path):
+    with pytest.raises(ValueError):
+        apply_edits(
+            tmp_path,
+            [BenchEdit(path=path, action="create", old="", new="x = 1\n")],
+        )
+
+
+def test_apply_edits_validation_errors(tmp_path):
+    write_files(
+        tmp_path,
+        {
+            "backend/apex/dup.py": "foo foo\n",
+            "backend/apex/same.py": "value = 1\n",
+        },
+    )
+    cases = [
+        ([], "Expected one to twelve edits"),
+        (
+            [
+                BenchEdit(
+                    path="scripts/tool.py", action="create", old="", new="x = 1\n"
+                )
+            ],
+            "new files may only be created under",
+        ),
+        (
+            [
+                BenchEdit(
+                    path="backend/apex/same.py",
+                    action="create",
+                    old="",
+                    new="x = 1\n",
+                )
+            ],
+            "create target already exists",
+        ),
+        (
+            [
+                BenchEdit(
+                    path="backend/apex/dup.py",
+                    action="replace",
+                    old="foo",
+                    new="bar",
+                )
+            ],
+            "matched old text 2 times",
+        ),
+        (
+            [
+                BenchEdit(
+                    path="backend/apex/same.py",
+                    action="replace",
+                    old="value = 1",
+                    new="value = 1",
+                )
+            ],
+            "replace produced no change",
+        ),
+        (
+            [
+                BenchEdit(
+                    path="backend/apex/same.py",
+                    action="replace",
+                    old="",
+                    new="x",
+                )
+            ],
+            "replace requires non-empty old text",
+        ),
+        (
+            [
+                BenchEdit(
+                    path="backend/apex/missing.py",
+                    action="append",
+                    old="",
+                    new="x",
+                )
+            ],
+            "append target does not exist",
+        ),
+        (
+            [
+                BenchEdit(
+                    path="backend/apex/missing.py",
+                    action="overwrite",
+                    old="",
+                    new="x",
+                )
+            ],
+            "overwrite target does not exist",
+        ),
+        (
+            [
+                BenchEdit(
+                    path="backend/apex/same.py",
+                    action="overwrite",
+                    old="",
+                    new="x" * (MAX_FILE_BYTES + 1),
+                )
+            ],
+            "resulting file exceeds size limit",
+        ),
+        (
+            [
+                BenchEdit(
+                    path="backend/apex/fresh.py",
+                    action="create",
+                    old="unexpected",
+                    new="x = 1\n",
+                )
+            ],
+            "create must have an empty old field",
+        ),
+        (
+            [
+                BenchEdit(
+                    path="backend/apex/fresh.py",
+                    action="replace",
+                    old="x",
+                    new="y",
+                )
+            ],
+            "replace target does not exist",
+        ),
+        (
+            [
+                BenchEdit(
+                    path="backend/apex/same.py",
+                    action="delete",
+                    old="",
+                    new="",
+                )
+            ],
+            "unsupported action",
+        ),
+    ]
+    for edits, message in cases:
+        with pytest.raises(ValueError, match=message):
+            apply_edits(tmp_path, edits)
+    assert (tmp_path / "backend/apex/dup.py").read_text() == "foo foo\n"
+    assert not (tmp_path / "backend/apex/fresh.py").exists()
+
+
+def test_proposal_schema_is_strict():
+    valid = BenchProposal.model_validate(
+        {
+            "plan": "fix it",
+            "edits": [
+                {
+                    "path": "backend/apex/app.py",
+                    "action": "replace",
+                    "old": "a",
+                    "new": "b",
+                }
+            ],
+        }
+    )
+    assert valid.plan == "fix it"
+    with pytest.raises(ValidationError):
+        BenchProposal.model_validate({"plan": "p", "edits": []})
+    with pytest.raises(ValidationError):
+        BenchProposal.model_validate(
+            {
+                "plan": "p",
+                "edits": [
+                    {
+                        "path": "a",
+                        "action": "replace",
+                        "old": "x",
+                        "new": "y",
+                        "extra": 1,
+                    }
+                ],
+            }
+        )
+    with pytest.raises(ValidationError):
+        BenchProposal.model_validate({"plan": "p", "edits": []} | {"unexpected": True})
+
+
+# ---------------------------------------------------------------------------
+# Gates, verification results, task metadata and reports
+# ---------------------------------------------------------------------------
+
+
+def test_parse_gates_ignores_mismatched_markers():
+    output = (
+        "noise\n"
+        "===== GATE: pass-test =====\n"
+        "FAILED tests/test_x.py::test_x\n"
+        "AssertionError\n"
+        "===== EXIT: pass-test 1 =====\n"
+        "===== GATE: backend-existing =====\n"
+        "28 passed\n"
+        "===== EXIT: backend-existing 0 =====\n"
+        "===== GATE: bogus =====\n"
+        "body\n"
+        "===== EXIT: other 3 =====\n"
+    )
+    gates = parse_gates(output)
+    assert set(gates) == {"pass-test", "backend-existing"}
+    assert gates["pass-test"].returncode == 1
+    assert "FAILED tests/test_x.py::test_x" in gates["pass-test"].output
+    assert gates["pass-test"].output.endswith("AssertionError\n")
+    assert gates["backend-existing"].returncode == 0
+    assert gates["backend-existing"].output == "28 passed\n"
+
+
+def _verify_result(codes: dict[str, int | None], command_code: int = 1, output: str = "raw"):
+    gates = {
+        name: GateResult(name, code, f"{name} output\n")
+        for name, code in codes.items()
+        if code is not None
+    }
+    return VerifyResult(
+        CommandResult(command_code, output, 1.5, timed_out=False), gates
+    )
+
+
+def test_verify_result_pass_fail_and_failure_text():
+    passing = _verify_result(
+        {
+            "pass-test": 0,
+            "backend-existing": 0,
+            "frontend-existing": 0,
+            "frontend-build": 0,
+        },
+        command_code=0,
+    )
+    assert passing.passed is True
+    assert passing.codes() == {
+        "pass-test": 0,
+        "backend-existing": 0,
+        "frontend-existing": 0,
+        "frontend-build": 0,
+    }
+
+    failing = _verify_result(
+        {
+            "pass-test": 1,
+            "backend-existing": 0,
+            "frontend-existing": 0,
+            "frontend-build": 0,
+        },
+        command_code=1,
+    )
+    assert failing.passed is False
+    failure = failing.failure_text()
+    assert "pass-test failed (exit 1)" in failure
+    assert "pass-test output" in failure
+    assert "backend-existing failed" not in failure
+
+    missing = _verify_result({"pass-test": 1}, command_code=1)
+    assert missing.passed is False
+    assert "no gate result" in missing.failure_text()
+
+    timed_out = VerifyResult(
+        CommandResult(0, "raw", 1.0, timed_out=True),
+        passing.gates,
+    )
+    assert timed_out.passed is False
+    assert "timed_out=True" in timed_out.failure_text()
+
+
+def test_clip_text_and_format_duration():
+    assert clip_text("short", 200) == "short"
+    long = "a" * 1000
+    clipped = clip_text(long, 200)
+    assert "truncated" in clipped
+    assert len(clipped) <= 260
+    assert format_duration(None) == "—"
+    assert format_duration(0) == "0m 00s"
+    assert format_duration(125.4) == "2m 05s"
+
+
+def test_task_table_and_protected_tests_are_consistent():
+    assert len(TASKS) == 10
+    assert len({task.id for task in TASKS}) == 10
+    assert {task.pass_test for task in TASKS} == set(PROTECTED_TESTS)
+    assert all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in PROTECTED_TESTS.values())
+    assert TASKS_BY_ID["B1"].verify_target == "test_bench_b1_query_summary.py"
+    assert (
+        TASKS_BY_ID["B3"].verify_target
+        == "src/api/client.benchmark.test.ts"
+    )
+
+    doc = (Path(__file__).resolve().parents[1] / "BENCHMARK.md").read_text(
+        encoding="utf-8"
+    )
+    start = doc.index("### Bug fixes")
+    end = doc.index("### Pass-test and freeze plan")
+    digest = hashlib.sha256(doc[start:end].encode("utf-8")).hexdigest()
+    assert digest == "eb7d84941117db987a24f847dda73525680f3cecb7c789a230c3040d20ae5243"
+
+
+def test_parse_task_ids_and_run_id_validation(tmp_path):
+    assert [task.id for task in parse_task_ids("all")] == [task.id for task in TASKS]
+    assert [task.id for task in parse_task_ids(" b1, F3 ")] == ["B1", "F3"]
+    with pytest.raises(ValueError, match="Unknown task IDs"):
+        parse_task_ids("B1,ZZ")
+    with pytest.raises(ValueError, match="No tasks selected"):
+        parse_task_ids(" , ")
+
+    engine = SimpleNamespace(
+        state=tmp_path,
+        model_name="test-model",
+        num_ctx=2048,
+        context_chars=42_000,
+        attempts=1,
+        repo=tmp_path,
+        sandbox=SimpleNamespace(image="test-image"),
+    )
+    with pytest.raises(ValueError, match="run_id"):
+        run_benchmark(engine, run_id="x")
+    (tmp_path / "runs" / "run1").mkdir(parents=True)
+    with pytest.raises(FileExistsError):
+        run_benchmark(engine, run_id="run1")
+
+
+def test_check_protected_tests_and_optional_apex_repo(tmp_path):
+    with pytest.raises(ValueError, match="Frozen pass test is missing"):
+        check_protected_tests(tmp_path)
+    if not (DEFAULT_APEX / ".git").exists():
+        pytest.skip("local Apex checkout is not present")
+    verify_repository_frozen(DEFAULT_APEX)
+
+
+def test_render_run_report_includes_evidence(apexish_repo):
+    context = select_context(
+        apexish_repo, goal=GOAL, pass_test=PASS_TEST, max_chars=42_000
+    )
+    read_report = context.to_report()
+    run_summary = {
+        "run_id": "unitrun",
+        "started_at": "2026-12-23T00:00:00+00:00",
+        "finished_at": "2026-12-23T00:01:00+00:00",
+        "model": "qwen3:8b",
+        "num_ctx": 20480,
+        "image": "lie-apex-test:phase2-frozen",
+        "attempts": 5,
+        "passed_count": 1,
+        "task_count": 1,
+        "elapsed_seconds": 60.0,
+    }
+    attempt = {
+        "attempt": 1,
+        "outcome": "passed",
+        "gates": {
+            "pass-test": 0,
+            "backend-existing": 0,
+            "frontend-existing": 0,
+            "frontend-build": 0,
+        },
+        "model_elapsed_seconds": 12.0,
+        "verification_elapsed_seconds": 8.0,
+        "usage": {
+            "prompt_eval_count": 100,
+            "eval_count": 20,
+            "prompt_chars": 400,
+            "response_chars": 80,
+        },
+        "plan": "add delete_gadget to store",
+        "prompt_file": "/tmp/attempt-1-prompt.txt",
+        "diff_file": "/tmp/attempt-1.patch",
+        "output_file": "/tmp/attempt-1-output.txt",
+    }
+    task_summary = {
+        "id": "T1",
+        "title": "Delete gadget",
+        "kind": "backend",
+        "goal": GOAL,
+        "branch": "benchmark/unitrun/delete-gadget",
+        "worktree": "/tmp/worktree",
+        "model": "qwen3:8b",
+        "status": "passed",
+        "passed": True,
+        "commit": "abcdef1234567890abcdef1234567890abcdef12",
+        "attempts": [attempt],
+        "elapsed_seconds": 60.0,
+        "baseline": {
+            "gates": {
+                "pass-test": 1,
+                "backend-existing": 0,
+                "frontend-existing": 0,
+                "frontend-build": 0,
+            }
+        },
+        "read_reports": [read_report],
+        "committed_diff": "diff --git a/x b/x\n+fixed\n",
+        "final_diff": "",
+        "final_output": "verification output line\n",
+    }
+    rendered = render_run_report(run_summary, [task_summary])
+    assert "Tasks passed: 1/1" in rendered
+    assert "| T1 | backend | PASS | 1 | 1m 00s | 100/20 | `qwen3:8b` | `abcdef1234` |" in rendered
+    assert "READ backend/tests/test_bench_x.py" in rendered
+    assert "shown=excerpt lines" in rendered
+    assert "Attempt 1: outcome=passed" in rendered
+    assert "prompt_file: `/tmp/attempt-1-prompt.txt`" in rendered
+    assert "+fixed" in rendered
+    assert "verification output line" in rendered

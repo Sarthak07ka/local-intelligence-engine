@@ -195,17 +195,47 @@ Selection: 4 bugs, 4 small features, 2 harder tasks (Google Sign-In and live ale
 
 ---
 
-## Phase 3 — Engine capabilities (not started; gated on Phase 2 approval)
+## Phase 3 — Engine capabilities (complete)
 
-Required capabilities to build and demonstrate before Phase 4 scoring:
+Status: **complete** (verified locally 2026-12-23; no Phase 4 scoring results yet). The engine is independent of the existing unittest repair runtime so the deliberately broken calculator fixture and its tests stay unchanged.
 
-- Run Apex backend pytest and frontend vitest/build inside Docker (not only host Python/Node).
-- Read large files in chunks, with verified full-file coverage and explicit read/skipped reporting.
-- Allow creating new files in the workspace (needed by F4, H1, H2).
-- Work on a separate branch per task; report the diff and complete test output.
-- Retry a failing attempt up to 5 times, recording each attempt.
+### Capabilities built
 
-No engine changes for Phase 3 begin until the Phase 2 list is approved and frozen.
+- **Docker verification for Apex gates.** [`scripts/build_apex_test_image.py`](scripts/build_apex_test_image.py) builds local image `lie-apex-test:phase2-frozen` from the pinned `python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14` image and frozen Apex commit `a606c9f` (Node 20 dependencies baked at `/opt/apex/node_modules`). [`docker/apex-test/lie-test`](docker/apex-test/lie-test) runs four fixed gates inside the container: `pass-test` (this task's frozen acceptance test), `backend-existing` (`pytest tests --ignore-glob='tests/test_bench_*'`), `frontend-existing` (`vitest run src/api/client.test.ts`) and `frontend-build` (`npm run build`). [`src/lie/bench.py`](src/lie/bench.py) runs it read-only and network-disabled (`--network=none --read-only --user=65534:65534 --cap-drop=ALL --security-opt=no-new-privileges --cpus=4 --memory=2500m --pids-limit=512`, copies `/workspace-ro` to writable tmpfs `/work`). A baseline is accepted only when `pass-test` exits exactly `1` and the three existing gates exit `0`; a task passes only when all four gates exit `0`.
+- **Chunked verified reading and explicit skipped reporting.** [`src/lie/bench_context.py`](src/lie/bench_context.py) reads files in 80-line chunks, hashes every chunk, re-assembles them byte-for-byte and verifies full-file coverage (`coverage=1.0`) and the file SHA-256. Every file in the repository is either `READ` (with lines, bytes, chunks, digest, coverage and shown lines) or `SKIPPED` with a reason (other test file, package init filler, not relevant, outside task source scope, excluded directory, hidden, symlink, unsupported type, binary, oversize, non UTF-8, context budget). Large or budget-limited files are still fully read and verified, and only their most relevant verified chunks are shown in the prompt with explicit `----- excerpt: lines X-Y of Z (markers are not file content) -----` markers.
+- **Generic context selection.** Selection combines plain task terms, distinctive test identifiers and quoted literals, condensed failure highlights, route matching (`APIRouter(prefix=...)` + decorators against `/api/v1/...` test URLs) and local Python/TypeScript imports up to depth 3. Optional expansion requires a relevance score of at least 20 and is capped at 3 files.
+- **Bounded edit protocol and new files.** The local model returns strict JSON `{"plan": str, "edits": [{"path", "action", "old", "new"}]}` (1–12 atomic edits; actions `replace`, `create`, `append`, `overwrite`). Edits reject test, hidden, dependency, build and data paths; `create` is allowed only under `backend/apex/` or `frontend/src/`. All edits are validated before any write; frozen pass-test hashes are re-checked after applying edits and before committing.
+- **Separate branch per task and reported evidence.** Each task uses branch `benchmark/<run_id>/<slug>` and worktree `~/.lie-workspaces/apex-bench/<run_id>/<slug>` starting from `a606c9f`. Passed tasks get a local commit `benchmark(<ID>): <title>`; no push. Failed tasks reset the worktree in `finally`. Each run writes `run.json`, `run-report.md`, per-task `summary.json`, prompt/proposal/patch/verification output files and `events.jsonl`.
+- **Retries.** Up to 5 model attempts per task by default, each recording prompt, proposal, changed paths, diff, gates, timings and token usage. Previous attempts are summarized and the latest failure output is included, condensed to key error/assertion lines plus a head/tail raw excerpt when longer than 6,000 characters. Duplicate proposals and rejected edits consume an attempt and are logged.
+- **CLI.** `lie bench run --run-id <fresh-id> [--tasks ...] [--model ...] [--num-ctx ...] [--context-chars ...] [--verify-only]` and `lie bench context --root <checkout> --task <ID>` are wired in [`src/lie/bench_cli.py`](src/lie/bench_cli.py) and [`src/lie/cli.py`](src/lie/cli.py).
+
+### Verification output
+
+```text
+$ export PATH="$HOME/.local/bin:$PATH" TMPDIR="$HOME/.cache/lie-pytest-tmp"
+$ .venv/bin/ruff check .
+All checks passed!
+
+$ .venv/bin/pytest -q
+241 passed, 1 warning, 90 subtests passed in 29.31s
+# 203 existing tests + 38 new tests in tests/test_bench.py; Docker runtime tests included.
+
+$ .venv/bin/lie --state "$HOME/.cache/lie-bench-smoke" bench run --run-id smoke1 --tasks B3 --worktrees "$HOME/.cache/lie-bench-smoke/worktrees"
+{"run_id": "smoke1", "task_count": 1, "passed_count": 1, "elapsed_seconds": 36.556,
+ "results": [{"id": "B3", "status": "passed", "attempts": 1, "tokens_in": 1572, "tokens_out": 152,
+              "commit": "0b61e2ef43dc589609fe2b68b30b54f00c16a88d"}]}
+
+$ .venv/bin/lie --state "$HOME/.cache/lie-bench-smoke" bench run --run-id smoke2 --tasks B1 --worktrees "$HOME/.cache/lie-bench-smoke/worktrees"
+{"run_id": "smoke2", "task_count": 1, "passed_count": 1, "elapsed_seconds": 117.826,
+ "results": [{"id": "B1", "status": "passed", "attempts": 2, "tokens_in": 10506, "tokens_out": 1156,
+              "commit": "40b3dedad379ec380c4c21623cd409a969382e3c"}]}
+```
+
+- B3 smoke: all four Docker gates passed on attempt 1 (pass-test 1 test, 28 backend existing passed, 2 frontend existing passed, build transformed 1607 modules); 1 read report with 2 files, 2 verified chunks and explicit skipped counts.
+- B1 smoke: attempt 1 fixed `overtakes` only (`pass-test` exit 1; the verification output was fed back into attempt 2 with an excerpted `duck_store.py` read), attempt 2 fixed `incidents` and all gates passed; both attempts recorded in `run-report.md` with diffs and full verification output.
+- Baseline Docker verification on all 10 frozen tasks (scratch run `setupcheck4`, not an official Phase 4 run): every task `pass-test` exit 1 with the expected failure, `backend-existing` 0 (28 passed), `frontend-existing` 0 (2 passed), `frontend-build` 0 (1607 modules transformed); 98.4s total (9–11s per task).
+- Prompt calibration on the largest selected H2 prompt (49,343 characters) reported `prompt_eval_count: 11815` tokens with `num_ctx=20480`, leaving room for the 4,096-token generation cap; no prompt truncation.
+- Deliberately broken calculator fixture and its separate tests are untouched; all 203 existing host tests remained green.
 
 ---
 

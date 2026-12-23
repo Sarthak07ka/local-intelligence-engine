@@ -1,0 +1,101 @@
+#!/bin/sh
+# Fixed, trusted test entrypoint baked into the local Apex test image.
+# Usage: lie-test <mode> [args...]
+# Runs inside a read-only container with a writable /work tmpfs. The mounted
+# repository at /workspace-ro is copied fresh for every invocation.
+set -u
+
+mode="${1:-}"
+shift || true
+
+rm -rf /work/repo /work/frontend/node_modules /work/frontend/dist 2>/dev/null || true
+mkdir -p /work/repo
+cp -a /workspace-ro/. /work/repo/
+rm -rf /work/repo/.git /work/repo/.venv /work/repo/backend/.venv /work/repo/frontend/node_modules /work/repo/frontend/dist
+chmod -R u+rwX /work/repo
+cp -a /opt/apex/node_modules /work/repo/frontend/node_modules
+
+export HOME=/tmp
+export TMPDIR=/tmp
+export CI=1
+export PYTHONDONTWRITEBYTECODE=1
+export NO_COLOR=1
+
+run_pytest_target() {
+  test_file="$1"
+  cd /work/repo/backend && python -m pytest "tests/$test_file" -q --no-header -p no:cacheprovider
+}
+run_pytest_existing() {
+  cd /work/repo/backend && python -m pytest tests --ignore-glob='tests/test_bench_*' -q --no-header -p no:cacheprovider
+}
+run_pytest_all() {
+  cd /work/repo/backend && python -m pytest tests -q --no-header -p no:cacheprovider
+}
+run_vitest_target() {
+  test_file="$1"
+  cd /work/repo/frontend && ./node_modules/.bin/vitest run "$test_file"
+}
+run_vitest_existing() {
+  cd /work/repo/frontend && ./node_modules/.bin/vitest run src/api/client.test.ts
+}
+run_vitest_all() {
+  cd /work/repo/frontend && ./node_modules/.bin/vitest run
+}
+run_build() {
+  cd /work/repo/frontend && npm run build
+}
+
+run_gate() {
+  gate_name="$1"
+  shift
+  echo "===== GATE: $gate_name ====="
+  ( "$@" ) 2>&1
+  gate_code=$?
+  echo "===== EXIT: $gate_name $gate_code ====="
+  return "$gate_code"
+}
+
+case "$mode" in
+  pytest-target)
+    run_pytest_target "${1:-}"
+    ;;
+  pytest-existing)
+    run_pytest_existing
+    ;;
+  pytest-all)
+    run_pytest_all
+    ;;
+  vitest-target)
+    run_vitest_target "${1:-}"
+    ;;
+  vitest-existing)
+    run_vitest_existing
+    ;;
+  vitest-all)
+    run_vitest_all
+    ;;
+  build)
+    run_build
+    ;;
+  verify)
+    kind="${1:-}"
+    target_file="${2:-}"
+    status=0
+    if [ "$kind" = "backend" ]; then
+      run_gate pass-test run_pytest_target "$target_file" || status=1
+    elif [ "$kind" = "frontend" ]; then
+      run_gate pass-test run_vitest_target "$target_file" || status=1
+    else
+      echo "unknown verify kind: $kind" >&2
+      exit 2
+    fi
+    run_gate backend-existing run_pytest_existing || status=1
+    run_gate frontend-existing run_vitest_existing || status=1
+    run_gate frontend-build run_build || status=1
+    exit "$status"
+    ;;
+  *)
+    echo "unknown mode: $mode" >&2
+    exit 2
+    ;;
+esac

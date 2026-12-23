@@ -80,7 +80,15 @@ def main() -> int:
     serve.add_argument("--ui", type=Path)
     memory_cli.register(commands)
     research_cli.register(commands)
+    from . import bench_cli
+
+    bench_cli.register(commands)
     args = parser.parse_args()
+    if args.command == "bench":
+        try:
+            return bench_cli.run(args)
+        except (OSError, ValueError, RuntimeError) as error:
+            parser.error(redact_output(str(error)))
     if args.command == "doctor":
         print(json.dumps(inspect_environment(), indent=2))
         return 0

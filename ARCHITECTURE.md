@@ -15,6 +15,7 @@ The CLI and loopback FastAPI service compose typed adapters around a bounded Pyt
 | Knowledge | Explicit project partitioning for memory notes, source excerpts and claims |
 | Extensions | Read-only repository search exposed through stdio MCP |
 | Repository study | Authorized local checkout or public GitHub URL mapped into bounded text files and modules; cached per-module local summaries; summary-guided file selection and full-file reads; grounded findings, verification steps, optional draft patch and explicit read/skipped report. Static only; tests are never run. |
+| Benchmark engine | Independent of the unittest runtime: per-task Git branch/worktree from a frozen Apex commit; chunked verified reads with explicit read/skipped reports; bounded JSON edits (`replace`/`create`/`append`/`overwrite`); four Docker gates (pass test, existing backend/frontend tests, frontend build); up to 5 recorded attempts; local commits on pass and reset on failure. |
 | Collaboration | Independent Git copies from pinned commits, separate agent branches and object stores |
 
 Docker has one fixed unittest command and mounts only source snapshots, read-only. Runtime edits cannot target unselected files and common test paths. A candidate may reach `awaiting_approval` only with qualifying sandbox evidence. Approval records export of a digest-matched patch. It does not change the source checkout.

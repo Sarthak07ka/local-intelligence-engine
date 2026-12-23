@@ -4,7 +4,9 @@ Read AGENTS.md, ARCHITECTURE.md and SECURITY.md first. The acceptance baseline i
 
 ## Benchmark program
 
-Phase 1 is recorded in [BENCHMARK.md](BENCHMARK.md): Docker works locally, the Apex baseline is 28 backend pytest passed, 2 frontend vitest passed and the frontend build passed with no existing failures. Phase 2 is awaiting user approval of the 10-task Apex list in `BENCHMARK.md`; do not edit Apex, write pass tests into it, or write any fix before the list is approved and frozen. After approval, freeze the list (commit/hash), then build the Phase 3 engine capabilities and run Phase 4.
+Phase 1 is recorded in [BENCHMARK.md](BENCHMARK.md): Docker works locally, the Apex baseline is 28 backend pytest passed, 2 frontend vitest passed and the frontend build passed with no existing failures. Phase 2 is frozen on local Apex branch `benchmark/phase2-freeze` at `a606c9f2218531121ca6b6ed680369ab5923f055`; `main` remains untouched at `59f474d`, and nothing is pushed.
+
+Phase 3 engine is complete: `src/lie/bench.py`, `src/lie/bench_context.py`, `src/lie/bench_cli.py`, `docker/apex-test/`, `scripts/build_apex_test_image.py`, `tests/test_bench.py`. Use `lie bench context --root <checkout> --task <ID> [--failure-file ...]` to preview the verified read/skip selection and excerpts. Use `PATH="$HOME/.local/bin:$PATH" TMPDIR="$HOME/.cache/lie-pytest-tmp" .venv/bin/lie bench run --run-id <fresh-id> --tasks all --model qwen3:8b` from the engine repo to run official benchmark tasks. Each run id must be fresh; artifacts go to `~/.lie/benchmark/runs/<run-id>/` and worktrees to `~/.lie-workspaces/apex-bench/<run-id>/`. Preserve the deliberately broken calculator fixture and its tests; the benchmark engine is independent of the unittest repair runtime. Never push or merge benchmark branches without asking. Phase 4 official runs, failure analysis and the rerun are recorded in `BENCHMARK.md` Phase 4.
 
 ## Next implementation checkpoint
 
