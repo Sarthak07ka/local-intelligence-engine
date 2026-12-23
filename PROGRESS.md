@@ -1,6 +1,6 @@
 # Progress
 
-The private repository has a shared handoff, Conventional Commit history, feature branches, 11 milestone issues, and Linux GitHub Actions.
+The public repository has a shared handoff, Conventional Commit history, feature branches, 11 milestone issues, and Linux GitHub Actions.
 
 | Area | Verified evidence |
 |---|---|
@@ -20,3 +20,5 @@ Reproduction and measurement details are in [docs/benchmarks/README.md](docs/ben
 The integrated implementation at `11883d4` passed 181 Python tests, 90 subtests and two Playwright tests in the [Linux CI run](https://github.com/Sarthak07ka/local-intelligence-engine/actions/runs/51242918039). In addition to injected interruptions, recovery now passes a separate process-termination test that kills the CLI and resumes the same Docker-backed run from SQLite. The browser suite exercises repair, diff review, approved export, code search, memory and research report viewing.
 
 The Python 3.12 Apple Silicon build on the development host does not expose SQLite extension loading. Hybrid search therefore uses bounded exact cosine calculations over SQLite-cached vectors. The installed `all-minilm` model retrieved the calculator addition source from the natural-language query “combine two numbers.” Advisory model review now records a structured verdict against the patch digest and leaves approval to the user.
+
+Repository Study now starts from an authorized local directory or public GitHub URL and a plain-language goal. It inventories candidate files, selects source excerpts, and requests one bounded local Ollama report. It shows a draft diff only when the proposed edits match the inspected source as a set. The Apex Google Sign-In study identified the app purpose and candidate integration points but produced no implementation. A separate live Ollama run drafted the correct calculator source edit. CI for the initial study workflow passed 186 Python tests and three Playwright tests.
