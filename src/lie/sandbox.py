@@ -12,6 +12,58 @@ from dataclasses import dataclass
 from pathlib import Path
 
 IMAGE = "python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14"
+DEFAULT_DOCKER_HOST = "unix:///var/run/docker.sock"
+
+
+def _docker_context_host(env: dict[str, str] | None = None) -> str | None:
+    try:
+        probe = subprocess.run(
+            [
+                "docker",
+                "context",
+                "inspect",
+                "--format",
+                "{{.Endpoints.docker.Host}}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    host = probe.stdout.strip()
+    if (
+        probe.returncode == 0
+        and host.startswith("unix://")
+        and Path(host.removeprefix("unix://")).is_socket()
+    ):
+        return host
+    return None
+
+
+def docker_host() -> str | None:
+    """Resolve the active local Docker unix socket without trusting host client config.
+
+    Order: explicit unix DOCKER_HOST, the default socket, then the active Docker
+    context (for runtimes such as Colima that expose a per-user socket). If a
+    custom DOCKER_CONFIG has no usable local context, fall back to the user's
+    default Docker configuration.
+    """
+    configured = os.environ.get("DOCKER_HOST", "")
+    if configured.startswith("unix://"):
+        return configured
+    if Path(DEFAULT_DOCKER_HOST.removeprefix("unix://")).is_socket():
+        return DEFAULT_DOCKER_HOST
+    host = _docker_context_host()
+    if host:
+        return host
+    if "DOCKER_CONFIG" in os.environ:
+        env = dict(os.environ)
+        env.pop("DOCKER_CONFIG", None)
+        return _docker_context_host(env)
+    return None
 
 
 @dataclass(frozen=True)
@@ -55,7 +107,12 @@ class DockerSandbox:
         if any(char in mount for char in ',\n"\r'):
             raise SandboxError("Unsupported Docker mount path")
         name = "lie-" + uuid.uuid4().hex
-        client = ["docker", "--config", config, "--host", "unix:///var/run/docker.sock"]
+        host = docker_host()
+        if host is None:
+            raise SandboxError(
+                "Docker socket is unavailable; start Docker or set DOCKER_HOST"
+            )
+        client = ["docker", "--config", config, "--host", host]
         command = [
             *client,
             "run",

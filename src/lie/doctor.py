@@ -7,7 +7,7 @@ import subprocess
 from contextlib import closing
 from pathlib import Path
 
-from .sandbox import IMAGE
+from .sandbox import IMAGE, docker_host
 
 
 def inspect_environment() -> dict:
@@ -19,19 +19,17 @@ def inspect_environment() -> dict:
             fts5 = False
 
     docker = shutil.which("docker")
-    local_socket = Path("/var/run/docker.sock").is_socket()
+    host = docker_host() if docker else None
+    local_socket = bool(
+        host
+        and host.startswith("unix://")
+        and Path(host.removeprefix("unix://")).is_socket()
+    )
     image = False
     if docker and local_socket:
         try:
             probe = subprocess.run(
-                [
-                    docker,
-                    "--host",
-                    "unix:///var/run/docker.sock",
-                    "image",
-                    "inspect",
-                    IMAGE,
-                ],
+                [docker, "--host", host, "image", "inspect", IMAGE],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=5,
@@ -49,6 +47,7 @@ def inspect_environment() -> dict:
         "git_cli": bool(shutil.which("git")),
         "ollama_cli": bool(shutil.which("ollama")),
         "docker_cli": bool(docker),
+        "docker_host": host,
         "docker_socket": local_socket,
         "docker_test_image": image,
         "repair_ready": bool(docker and local_socket and image and fts5),

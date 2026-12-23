@@ -322,3 +322,150 @@ def test_real_docker_recovers_after_process_is_killed(tmp_path):
     assert observed["run_id"] == run_id
     assert observed["result"]["state"] == "awaiting_approval"
     assert "return a - b" in (repository / "calculator.py").read_text()
+
+
+def test_docker_host_prefers_explicit_unix_socket(monkeypatch):
+    from lie import sandbox
+
+    monkeypatch.setenv("DOCKER_HOST", "unix:///tmp/lie-explicit.sock")
+    assert sandbox.docker_host() == "unix:///tmp/lie-explicit.sock"
+
+
+def test_docker_host_ignores_tcp_and_prefers_local_default(monkeypatch, tmp_path):
+    from lie import sandbox
+
+    default = f"unix://{tmp_path}/default.sock"
+    monkeypatch.setenv("DOCKER_HOST", "tcp://127.0.0.1:2375")
+    monkeypatch.setattr(sandbox, "DEFAULT_DOCKER_HOST", default)
+    monkeypatch.setattr(
+        sandbox.Path,
+        "is_socket",
+        lambda self: str(self) == f"{tmp_path}/default.sock",
+    )
+    assert sandbox.docker_host() == default
+
+
+def test_docker_host_resolves_active_local_context(monkeypatch, tmp_path):
+    import subprocess
+
+    from lie import sandbox
+
+    monkeypatch.setenv("DOCKER_HOST", "")
+    monkeypatch.setattr(
+        sandbox, "DEFAULT_DOCKER_HOST", f"unix://{tmp_path}/missing.sock"
+    )
+    target = tmp_path / "colima.sock"
+    monkeypatch.setattr(
+        sandbox.Path, "is_socket", lambda self: str(self) == str(target)
+    )
+
+    def fake_run(args, **kwargs):
+        assert args[:3] == ["docker", "context", "inspect"]
+        return subprocess.CompletedProcess(args, 0, f"unix://{target}\n", "")
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+    assert sandbox.docker_host() == f"unix://{target}"
+
+
+def test_docker_host_falls_back_to_default_config_for_context(monkeypatch, tmp_path):
+    import subprocess
+
+    from lie import sandbox
+
+    monkeypatch.setenv("DOCKER_HOST", "")
+    monkeypatch.setenv("DOCKER_CONFIG", str(tmp_path / "custom-config"))
+    monkeypatch.setattr(
+        sandbox, "DEFAULT_DOCKER_HOST", f"unix://{tmp_path}/missing.sock"
+    )
+    target = tmp_path / "colima.sock"
+    monkeypatch.setattr(
+        sandbox.Path, "is_socket", lambda self: str(self) == str(target)
+    )
+    seen = []
+
+    def fake_run(args, **kwargs):
+        env = kwargs.get("env")
+        seen.append(env)
+        if env is None:
+            return subprocess.CompletedProcess(
+                args, 0, "unix:///var/run/docker.sock\n", ""
+            )
+        return subprocess.CompletedProcess(args, 0, f"unix://{target}\n", "")
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+    assert sandbox.docker_host() == f"unix://{target}"
+    assert seen[0] is None
+    assert "DOCKER_CONFIG" not in seen[1]
+
+
+def test_docker_host_rejects_remote_or_missing_context_socket(monkeypatch, tmp_path):
+    import subprocess
+
+    from lie import sandbox
+
+    monkeypatch.setenv("DOCKER_HOST", "")
+    monkeypatch.setattr(
+        sandbox, "DEFAULT_DOCKER_HOST", f"unix://{tmp_path}/missing.sock"
+    )
+    monkeypatch.setattr(
+        sandbox.Path, "is_socket", lambda self: False
+    )
+
+    outputs = iter(
+        [
+            subprocess.CompletedProcess([], 0, "tcp://10.0.0.5:2375\n", ""),
+            subprocess.CompletedProcess([], 0, f"unix://{tmp_path}/absent.sock\n", ""),
+            subprocess.CompletedProcess([], 1, "", "no context"),
+        ]
+    )
+    monkeypatch.setattr(sandbox.subprocess, "run", lambda *a, **k: next(outputs))
+    for _ in range(3):
+        assert sandbox.docker_host() is None
+
+
+def test_sandbox_rejects_missing_docker_host(monkeypatch, tmp_path):
+    import pytest
+
+    from lie import sandbox
+
+    monkeypatch.setattr(sandbox, "docker_host", lambda: None)
+    with pytest.raises(sandbox.SandboxError, match="Docker socket is unavailable"):
+        sandbox.DockerSandbox().run_tests(tmp_path, str(tmp_path / "config"))
+
+
+def test_doctor_reports_resolved_docker_host_without_remote_probe(monkeypatch):
+    from lie import doctor
+
+    monkeypatch.setattr(
+        doctor.shutil,
+        "which",
+        lambda name: "/usr/bin/docker" if name == "docker" else None,
+    )
+    monkeypatch.setattr(doctor, "docker_host", lambda: None)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("doctor must not probe without a local socket")
+
+    monkeypatch.setattr(doctor.subprocess, "run", forbidden)
+    probe = doctor.inspect_environment()
+    assert probe["docker_cli"] is True
+    assert probe["docker_host"] is None
+    assert probe["docker_socket"] is False
+    assert probe["docker_test_image"] is False
+    assert probe["repair_ready"] is False
+
+
+def test_doctor_rejects_non_unix_host(monkeypatch):
+    from lie import doctor
+
+    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(doctor, "docker_host", lambda: "tcp://10.0.0.5:2375")
+    monkeypatch.setattr(
+        doctor.subprocess,
+        "run",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("unexpected probe")),
+    )
+    probe = doctor.inspect_environment()
+    assert probe["docker_host"] == "tcp://10.0.0.5:2375"
+    assert probe["docker_socket"] is False
+    assert probe["repair_ready"] is False

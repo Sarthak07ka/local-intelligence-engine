@@ -4,7 +4,7 @@ A local-first workspace for diagnosing failing Python projects, generating repai
 
 ## Install
 
-Requires Python 3.12. The repair runner also needs Docker at `/var/run/docker.sock`. Docker Desktop can create this socket on macOS. Ollama and Node.js 22+ are optional for local model generation and the browser workspace, respectively.
+Requires Python 3.12. The repair runner also needs Docker with a local unix socket. On Linux the default is `/var/run/docker.sock`; on macOS, Docker Desktop or Colima can expose a per-user socket. `lie` resolves the daemon in this order: an explicit `unix://` `DOCKER_HOST`, `/var/run/docker.sock`, then the active Docker context endpoint (for example Colima's `~/.colima/default/docker.sock`). Non-unix and remote endpoints are not used for test execution. Ollama and Node.js 22+ are optional for local model generation and the browser workspace, respectively.
 
 ```sh
 git clone https://github.com/Sarthak07ka/local-intelligence-engine.git
@@ -15,7 +15,9 @@ python -m pip install -e '.[server,mcp,dev]'
 docker pull python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
 ```
 
-Run `lie doctor` to inspect the local prerequisites and check for the pinned Docker image.
+Run `lie doctor` to inspect the local prerequisites, print the resolved `docker_host`, and check for the pinned Docker image.
+
+On macOS with Colima, only directories shared with the VM can be bind-mounted. `$HOME` is shared by default; if a test or command puts its state directory under `/private/var/folders`, run it with a `TMPDIR` under `$HOME` (for example `TMPDIR="$HOME/.cache/lie-tmp" .venv/bin/pytest -q`). The CLI's default `~/.lie` state directory works without changes.
 
 ## Diagnose a failing fixture
 

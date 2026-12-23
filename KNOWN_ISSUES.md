@@ -1,6 +1,7 @@
 # Known issues
 
 - The repair runtime supports trusted UTF-8 Python repositories with existing source and a failing unittest baseline. Arbitrary commands, installing dependencies in the workspace, adding files and full Git ignore matching are out of scope in the current runtime.
+- Docker bind mounts require the host source directory to be shared with the Docker VM. Colima shares `$HOME` by default, so state or test temp directories under `/private/var/folders` (the macOS default for pytest and Node `os.tmpdir()`) cannot be mounted; set `TMPDIR` under `$HOME` or configure additional Colima mounts. Remote Docker daemons and non-unix `DOCKER_HOST` endpoints are not used.
 - Pause and cancellation are cooperative at step boundaries. A model or Docker call can finish before the request is observed. Deliberate process termination can leave a container requiring cleanup.
 - Test outcomes come from in-process unittest discovery and should be regarded as regression evidence, with the trust assumptions in SECURITY.md.
 - The hosted adapter uses explicit endpoint configuration and estimated per-run budgets. Provider streaming, account budget enforcement, discovery and live external verification remain pending.

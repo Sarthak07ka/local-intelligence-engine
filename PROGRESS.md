@@ -14,6 +14,7 @@ The public repository has a shared handoff, Conventional Commit history, feature
 | Memory and MCP | Scoped local CRUD and export tests. A real stdio MCP client discovers and calls repository search. |
 | Provider fallback | Mocked local provider error falls back to a second explicitly listed local model. Hosted provider request formats and estimated-budget guards tested without paid calls. |
 | Duplicator | Two real Git checkouts were created at the same commit, and transfer/isolation tests passed. |
+| Local Docker runtime | Colima 0.10.3 + Lima 2.3.1 (Virtualization.Framework, virtiofs) and Docker CLI 29.10.2 run in user space on the Mac. `lie doctor` resolves `docker_host` to Colima's per-user unix socket and reports `repair_ready: true`. With `TMPDIR` under `$HOME`, `ruff check .` passed, 203 Python tests and 90 subtests passed including all Docker isolation, repair, recovery and process-kill tests, the desktop build passed, and all 3 Playwright tests passed. |
 
 Reproduction and measurement details are in [docs/benchmarks/README.md](docs/benchmarks/README.md). Remaining requirements are tracked in [HANDOFF.md](HANDOFF.md) and GitHub Issues.
 

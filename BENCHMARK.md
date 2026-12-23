@@ -1,0 +1,200 @@
+# Local Engineering Agent Benchmark
+
+Goal: reach a **10/10 local engineering agent** on this Mac — one sentence in, working and proven changes on the real Apex Intelligence project, with a recorded pass/fail benchmark. Target for the benchmark run: **8/10 unaided passes**.
+
+Rules for every phase:
+
+- Never edit or weaken a test to make a task pass. A task passes only when its pass test fails before the fix and passes after it without changing the pass test.
+- Never push, merge, delete repositories, or change GitHub settings without asking. All benchmark commits are local until approved.
+- No secrets in code, tests, docs, or logs. No paid API calls. Keep the deliberately broken calculator fixture and its tests separate from the host suite.
+- Never claim something works without showing the command output. Stop after each phase and explain it in five simple lines.
+- Record time, input/output tokens where available, model, and whether any part needed help by hand (or another AI). Only the engine's own unaided work counts as an unaided pass.
+
+---
+
+## Phase 1 — Environment and Apex baseline (complete)
+
+Recorded 2026-12-23 on macOS arm64, Python 3.12.7.
+
+### Local Docker runtime
+
+The host had no Docker daemon. A user-space stack was installed under `~/.local` (no Docker Desktop, no Homebrew, no admin password):
+
+| Component | Version / location |
+|---|---|
+| Lima | 2.3.1, `~/.local/opt/lima-2.3.1` (wrapper `~/.local/bin/limactl`) |
+| Colima | 0.10.3, `~/.local/opt/colima-0.10.3` (symlink `~/.local/bin/colima`) |
+| Docker CLI + buildx | 29.10.2 + buildx v0.39.1 (checksum-verified) |
+| Docker server | 29.5.2 in the Colima VM (`vz` + Virtualization.Framework, virtiofs) |
+| Active socket | `unix:///Users/sarthakkanodia/.colima/default/docker.sock` |
+| Pinned test image | `python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14`, pulled and run once with `--network=none` |
+
+Installed during Phase 1 setup: Lima, Colima, Docker CLI/buildx, and the Apex Python virtualenv and frontend `node_modules` (needed for the baseline). The instruction to ask before installing anything arrived around this setup; no further installs are planned and permission will be requested before any additional install.
+
+### Engine changes for local Docker
+
+- [`src/lie/sandbox.py`](src/lie/sandbox.py): resolves the Docker host in order — explicit unix `DOCKER_HOST`, `/var/run/docker.sock`, active Docker context endpoint (falling back to the default user Docker config if a custom `DOCKER_CONFIG` has no usable socket). TCP/remote endpoints are rejected. `run_tests` uses the resolved socket and raises `SandboxError("Docker socket is unavailable; start Docker or set DOCKER_HOST")` if none is available.
+- [`src/lie/doctor.py`](src/lie/doctor.py): reports `docker_host`, validates that it is a local unix socket, and probes the pinned image.
+- [`tests/test_runtime.py`](tests/test_runtime.py): 8 new tests for explicit unix `DOCKER_HOST`, TCP ignored by default, context resolution, `DOCKER_CONFIG` fallback, remote/missing context rejection, missing socket error, and doctor behavior.
+- Docs updated: [`README.md`](README.md), [`SECURITY.md`](SECURITY.md), [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md), [`PROGRESS.md`](PROGRESS.md), [`TASKS.md`](TASKS.md), [`HANDOFF.md`](HANDOFF.md), [`CHANGELOG.md`](CHANGELOG.md).
+
+### Verification output
+
+Commands run from the engine repository unless noted. `TMPDIR` is set under `$HOME` because Colima shares `$HOME` by default (see Limitations).
+
+```text
+$ export PATH="$HOME/.local/bin:$PATH"
+$ .venv/bin/lie doctor
+{
+  "architecture": "arm64",
+  "python": "3.12.7",
+  "sqlite": "3.45.3",
+  "fts5": true,
+  "git_cli": true,
+  "ollama_cli": true,
+  "docker_cli": true,
+  "docker_host": "unix:///Users/sarthakkanodia/.colima/default/docker.sock",
+  "docker_socket": true,
+  "docker_test_image": true,
+  "repair_ready": true
+}
+
+$ .venv/bin/ruff check .
+All checks passed!
+
+$ TMPDIR="$HOME/.cache/lie-pytest-tmp" .venv/bin/pytest -q
+203 passed, 1 warning, 90 subtests passed in 27.65s
+
+$ npm --prefix desktop run build
+✓ 28 modules transformed.
+✓ built in 259ms
+
+$ TMPDIR="$HOME/.cache/lie-pytest-tmp" PATH="$PWD/.venv/bin:$PATH" npm --prefix desktop test
+  3 passed (3.3s)
+```
+
+The 3 Playwright tests include a real Docker repair run in the desktop workspace: `runs a Docker repair, reviews evidence and approves a patch`.
+
+Docker repair smoke run against the deliberately broken fixture:
+
+```text
+$ TMPDIR="$HOME/.cache/lie-pytest-tmp" .venv/bin/lie --state "$HOME/.cache/lie-smoke-state" debug fixtures/calculator "Repair addition" --fixture-model
+{
+  "result": {
+    "state": "awaiting_approval",
+    ...
+    "output": "...\nRan 2 tests in 0.000s\n\nOK\n",
+  }
+}
+--- a/calculator.py
++++ b/calculator.py
+@@ -1,2 +1,2 @@
+ def add(a, b):
+-    return a - b
++    return a + b
+```
+
+### Real Apex baseline
+
+Repository: `/Users/sarthakkanodia/.lie-workspaces/apex-intelligence`, branch `main`, clean at `59f474d`.
+
+```text
+$ .venv/bin/python -m pytest -q
+28 passed, 14 warnings in 6.07s
+
+$ npm --prefix frontend test
+Test Files  1 passed (1)
+     Tests  2 passed (2)
+
+$ npm --prefix frontend run build
+✓ 1607 modules transformed.
+✓ built in 521ms
+```
+
+**Existing failures: 0.** The baseline is green; all 10 benchmark tasks are new work on top of it. Host-only note: a direct `import lightgbm` fails locally because `libomp.dylib` is missing; the backend code and tests exercised here do not use lightgbm/xgboost. Static Repository Study remains honest that its tests were not run.
+
+Apex's pytest fixture in `backend/tests/conftest.py` isolates `data/` and `registry/` to a temporary directory and checks production file hashes around the session, so running the baseline does not modify production data; `git status` remained clean after the runs above.
+
+### Limitations discovered
+
+- Colima shares only `$HOME` by default. macOS pytest/Node temp directories under `/private/var/folders` cannot be bind-mounted into containers. Run Docker-dependent tests with `TMPDIR="$HOME/.cache/lie-pytest-tmp"` (or another directory under `$HOME`), and keep `lie` state under `$HOME`.
+- The engine resolves only local unix sockets. TCP and remote `DOCKER_HOST` endpoints are intentionally not used for test execution.
+
+---
+
+## Phase 2 — Ten real Apex tasks (DRAFT, awaiting user approval)
+
+Status: **DRAFT — not frozen. No Apex files have been edited, no pass tests written, no fixes written.** Do not start Phase 3 or touch Apex until the user approves this list. After approval: write the pass tests first, confirm they fail on the untouched baseline, record their hashes and a local freeze commit in Apex (no push), then start Phase 3/4.
+
+Selection: 4 bugs, 4 small features, 2 harder tasks (Google Sign-In and live alert acknowledgement). All are grounded in gaps in the current Apex code and can be proven without paid APIs or real credentials.
+
+### Bug fixes
+
+| ID | Task | Target files | Pass test (written before fix) | Why it fails on baseline |
+|---|---|---|---|---|
+| **B1** | Query summary is computed from the page instead of all filtered rows for `overtakes` and `incidents`; `encounters` already counts the full filtered set. | `backend/apex/research/query_builder.py` | `backend/tests/test_bench_b1_query_summary.py`: seed 3 filtered overtakes (2 genuine, ordered so a 2-row page has only 1 genuine) and 3 filtered incidents; request `limit=2`. Assert `rows` length 2, overtakes `summary.sample_size == 3` and `genuine_count == 2`, incidents `summary.sample_size == 3`. | Current code returns `len(rows)` / sums only page rows: 2 and 1 for overtakes, 2 for incidents. |
+| **B2** | `ResearchQueryBuilder.execute_query` treats every unknown dataset as `incidents` instead of rejecting it. | `backend/apex/research/query_builder.py` | `backend/tests/test_bench_b2_dataset_validation.py`: on a temp seeded DuckDB, assert `execute_query(dataset="bogus")` raises `ValueError`; also assert the API still returns 422 for an invalid dataset. | Current engine's `else` branch silently runs the incidents query and returns dataset `incidents`. |
+| **B3** | Frontend API client does not normalize a trailing slash in `VITE_API_URL`, producing `//` in REST and WebSocket URLs. | `frontend/src/api/client.ts` | `frontend/src/api/client.benchmark.test.ts`: stub `VITE_API_URL="http://api.example.test/api/v1/"`, reset modules, stub `fetch`, import client; assert `apiGet("/research/findings")` calls `http://api.example.test/api/v1/research/findings` and `getLiveWsUrl()` is `ws://api.example.test/api/v1/live/ws`. | Current template concatenation yields `.../api/v1//research/findings` and `.../api/v1//live/ws`. |
+| **B4** | `OpenF1LiveProvider.get_session_metadata` recurses without bound on persistent 401/403 when `token_refresh_fn` returns a token. | `backend/apex/live/providers.py` | `backend/tests/test_bench_b4_auth_recursion.py`: fake client raises `httpx.HTTPStatusError` 401 twice; `token_refresh_fn` always returns `"fresh-token"`. Assert `get_session_metadata()` returns `{}` without `RecursionError`, refreshes at most once (`_auth_refresh_attempts == 1`), and records `_last_error == "HTTP 401"` with `_auth_expired is True`. | Current code calls `attempt_auth_recovery()` then recurses forever until `RecursionError`. |
+
+### Small features
+
+| ID | Task | Target files | Pass test (written before fix) | Why it fails on baseline |
+|---|---|---|---|---|
+| **F1** | Fetch a single research finding by ID with decoded JSON fields and a proper 404. | `backend/apex/db/sqlite_store.py`, `backend/apex/api/routers/predictive_research.py` | `backend/tests/test_bench_f1_finding_detail.py`: seed a finding through SQLite, `GET /api/v1/research/findings/{id}` returns 200 with matching decoded fields (`results` as dict, `supporting_evidence` as list); unknown ID returns 404. | Only list and graph endpoints exist; `GET .../{id}` returns 404 for existing findings. |
+| **F2** | Delete a saved observatory workspace by ID (SQLite delete + API), with 404 for unknown IDs. | `backend/apex/db/sqlite_store.py`, `backend/apex/api/routers/predictive_research.py` | `backend/tests/test_bench_f2_workspace_delete.py`: save two workspaces via `POST /api/v1/observatory/workspaces`, `DELETE /api/v1/observatory/workspaces/{id}` returns 200 `{"deleted": true, "workspace_id": id}`, list no longer contains it; deleting the same ID again returns 404. | No `delete_workspace` method or DELETE route; baseline returns 405/404 and cannot remove saved workspaces. |
+| **F3** | Driver history endpoint accepts optional `season` and `limit` filters instead of always returning all profiles and a hardcoded 40 races. | `backend/apex/api/routers/intelligence_sim.py` | `backend/tests/test_bench_f3_driver_history.py`: seed profiles/results across 2023 and 2024; `GET /api/v1/drivers/ver/history?season=2024&limit=2` returns only 2024 profiles and 2 newest 2024 races; default request returns both profiles (4 races); `limit=0` returns 422. | Route ignores query params: returns all profiles and up to 40 races regardless of `season`/`limit`; `limit=0` returns 200. |
+| **F4** | Export custom research query results as CSV from the Research Copilot Lab (in addition to the existing JSON export). | `frontend/src/utils/queryCsv.ts` (new), `frontend/src/workspaces/ResearchCopilotLab.tsx` | `frontend/src/utils/queryCsv.benchmark.test.ts`: `queryResultToCsv(result)` produces a header from the union of row keys, escapes commas/quotes/newlines per RFC 4180 (quotes doubled), renders null/undefined as empty, serializes objects/arrays as JSON, and returns `""` for no rows. The test also checks `ResearchCopilotLab.tsx` imports/uses `queryResultToCsv` and renders an “Export CSV” control. | No CSV helper/file exists; importing it fails, and the UI only has `Export Reproducible JSON`. |
+
+### Harder tasks
+
+| ID | Task | Target files | Pass test (written before fix) | Why it fails on baseline |
+|---|---|---|---|---|
+| **H1** | **Google Sign-In** (full-stack, no real credentials): OAuth login/callback/me/logout backend with signed `HttpOnly` session cookie and CSRF state cookie, plus header Sign in/Sign out control. No new dependencies and no secrets committed. | `backend/apex/config.py`, `backend/apex/api/routers/auth.py` (new), `backend/apex/api/main.py`, `frontend/src/api/client.ts`, `frontend/src/components/AppShell.tsx`, `.env.example` | `backend/tests/test_bench_h1_google_auth.py` (TestClient; monkeypatch `httpx.post`/`httpx.get` as the Google token/userinfo endpoints): login redirects 302 to Google with `client_id`, `redirect_uri`, `response_type=code`, `openid email profile` scope and random `state`; sets `apex_oauth_state` HttpOnly cookie; callback validates state (wrong state → 400), exchanges code, fetches userinfo, sets signed HttpOnly `apex_session` cookie (value not the raw access token), redirects to the frontend; `/auth/me` returns the user with a valid cookie and `{"authenticated": false, "user": null}` for missing/tampered/expired cookies; `POST /auth/logout` clears the cookie; unconfigured login returns 503. The test also checks `AppShell.tsx` has “Sign in with Google”, `/auth/google/login`, `/auth/me` and `/auth/logout` wiring. | Apex has no auth module, config, routes, cookies, or UI; endpoints return 404 and no signed-session logic exists. |
+| **H2** | **Live alert acknowledgement workflow**: persist acknowledgement in SQLite, expose authenticated-free acknowledge API, reflect it in live processor snapshots, and add an Acknowledge action in the Live Pit Wall. | `backend/apex/db/sqlite_store.py`, `backend/apex/live/stream_processor.py`, `backend/apex/api/routers/live.py`, `frontend/src/workspaces/LivePitWall.tsx` | `backend/tests/test_bench_h2_alert_ack.py`: create a live processor with a stub provider and emit an alert; snapshot alert shows `acknowledged: false`; `POST /api/v1/live/alerts/{id}/acknowledge` returns 200 with `acknowledged: true` and updated alert; SQLite `list_alerts()`, `GET /api/v1/live/alerts` and `GET /api/v1/live/state?tick=false` all show `acknowledged: true`; repeating is idempotent 200; unknown alert returns 404. Test also checks `LivePitWall.tsx` calls `/acknowledge` and renders an Acknowledge control. | `live_alerts.acknowledged` exists but nothing ever updates it; baseline has no acknowledge method, API route, snapshot field, or UI action. |
+
+### Pass-test and freeze plan (after approval only)
+
+1. Write the ten pass tests above as new test files; do not modify existing Apex tests.
+2. Run each pass test against the untouched `main` baseline and record the failure output (expected: every pass test fails for the reason above).
+3. Commit the pass tests and this approved task table to a local Apex branch (no push), record the commit hash and SHA-256 of this task table in this file, and mark Phase 2 **FROZEN**.
+4. In Phase 3, each task fix starts from that frozen commit on its own local branch; fixes may create files but may not alter the frozen pass tests. After each fix, run the pass test plus the full backend/frontend test suites and the frontend build.
+
+---
+
+## Phase 3 — Engine capabilities (not started; gated on Phase 2 approval)
+
+Required capabilities to build and demonstrate before Phase 4 scoring:
+
+- Run Apex backend pytest and frontend vitest/build inside Docker (not only host Python/Node).
+- Read large files in chunks, with verified full-file coverage and explicit read/skipped reporting.
+- Allow creating new files in the workspace (needed by F4, H1, H2).
+- Work on a separate branch per task; report the diff and complete test output.
+- Retry a failing attempt up to 5 times, recording each attempt.
+
+No engine changes for Phase 3 begin until the Phase 2 list is approved and frozen.
+
+---
+
+## Phase 4 — Scoring log (not started)
+
+Scoring formula: a task is **PASS** only if its frozen pass test fails before the fix and passes after the engine's own fix, with all existing Apex tests/build still passing and no pass-test edits. If a human or another AI made the change (or guided it beyond setup), mark it **aided** and it does not count as an unaided pass. Target: **8/10 unaided passes**; next milestone **10/10**.
+
+Fill one row per task per full rerun. Failure analysis and the rerun after fixing the most common failure go below the table.
+
+| Task | Type | Run 1 result | Unaided? | Time | Tokens (in/out) | Model | Help / notes |
+|---|---|---|---|---|---|---|---|
+| B1 | Bug | Pending | — | — | — | — | — |
+| B2 | Bug | Pending | — | — | — | — | — |
+| B3 | Bug (frontend) | Pending | — | — | — | — | — |
+| B4 | Bug | Pending | — | — | — | — | — |
+| F1 | Feature | Pending | — | — | — | — | — |
+| F2 | Feature | Pending | — | — | — | — | — |
+| F3 | Feature | Pending | — | — | — | — | — |
+| F4 | Feature (frontend) | Pending | — | — | — | — | — |
+| H1 | Hard — Google Sign-In | Pending | — | — | — | — | — |
+| H2 | Hard — alert acknowledgement | Pending | — | — | — | — | — |
+
+### Failure analysis and rerun
+
+_To be completed after Phase 4 Run 1. Fix the most common failure first, then rerun all 10 tasks and record both runs._

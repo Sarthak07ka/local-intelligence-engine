@@ -1,6 +1,10 @@
 # Handoff
 
-Read AGENTS.md, ARCHITECTURE.md and SECURITY.md first. The acceptance baseline is a trusted Python repository with failing unittest cases. Install with README.md and verify with `ruff check .`, `LIE_REQUIRE_DOCKER=1 pytest -q` and `npm --prefix desktop run build`. Browser acceptance requires Chromium and Docker. The Mac used for development has Ollama and Python 3.12 but lacks Docker.
+Read AGENTS.md, ARCHITECTURE.md and SECURITY.md first. The acceptance baseline is a trusted Python repository with failing unittest cases. Install with README.md and verify with `ruff check .`, `LIE_REQUIRE_DOCKER=1 pytest -q` and `npm --prefix desktop run build`. Browser acceptance requires Chromium and Docker. The Mac used for development now has Ollama, Python 3.12 and Docker through user-space Colima/Lima; `lie doctor` reports `repair_ready: true`. Colima shares `$HOME` by default, so run pytest and Playwright with a `TMPDIR` under `$HOME` (for example `TMPDIR="$HOME/.cache/lie-test-tmp"`), and keep run state under `$HOME` as well.
+
+## Benchmark program
+
+Phase 1 is recorded in [BENCHMARK.md](BENCHMARK.md): Docker works locally, the Apex baseline is 28 backend pytest passed, 2 frontend vitest passed and the frontend build passed with no existing failures. Phase 2 is awaiting user approval of the 10-task Apex list in `BENCHMARK.md`; do not edit Apex, write pass tests into it, or write any fix before the list is approved and frozen. After approval, freeze the list (commit/hash), then build the Phase 3 engine capabilities and run Phase 4.
 
 ## Next implementation checkpoint
 
