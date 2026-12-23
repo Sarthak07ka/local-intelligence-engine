@@ -42,13 +42,17 @@ class Runtime:
     def journal(self) -> Journal:
         return Journal(self.state / "runs.sqlite")
 
-    def run(self, repo: Path, goal: str, attempts: int = 5) -> tuple[str, bool]:
+    def run(
+        self, repo: Path, goal: str, attempts: int = 5, *, run_id: str | None = None
+    ) -> tuple[str, bool]:
         repo = repo.resolve(strict=True)
         if self.state.is_relative_to(repo):
             raise ValueError("State must be outside the source repository")
         self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
-        run_id = uuid.uuid4().hex
+        run_id = run_id or uuid.uuid4().hex
         journal = self.journal
+        if len(run_id) != 32 or any(char not in "0123456789abcdef" for char in run_id):
+            raise ValueError("Invalid run ID")
         root = self.state / run_id
         root.mkdir(mode=0o700)
         with run_lock(root):

@@ -74,3 +74,19 @@ class Journal:
             {"state": state, "at": at, "data": json.loads(payload)}
             for state, at, payload in rows
         ]
+
+    def recent_runs(self, limit: int = 100) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute(
+                """
+                WITH newest AS (
+                    SELECT run_id, MAX(sequence) AS sequence
+                    FROM events GROUP BY run_id ORDER BY sequence DESC LIMIT ?
+                )
+                SELECT events.run_id, events.state, events.at
+                FROM newest JOIN events ON events.sequence = newest.sequence
+                ORDER BY events.sequence DESC
+                """,
+                (limit,),
+            ).fetchall()
+        return [{"id": run_id, "state": state, "at": at} for run_id, state, at in rows]

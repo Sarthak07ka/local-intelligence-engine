@@ -1,13 +1,13 @@
 """Command line entry point."""
 
 import argparse
-import hashlib
 import json
 import re
 from dataclasses import asdict
 from pathlib import Path
 
 from . import memory_cli, research_cli
+from .artifacts import approve, verified_patch
 from .gateway import LocalGateway
 from .model import FixtureModel
 from .retrieval import search
@@ -43,9 +43,26 @@ def main() -> int:
     query.add_argument("repository", type=Path)
     query.add_argument("query")
     query.add_argument("--limit", type=int, choices=range(1, 65), default=8)
+    serve = commands.add_parser("serve")
+    serve.add_argument("workspace", type=Path)
+    serve.add_argument("--port", type=int, default=8349)
+    serve.add_argument("--ui", type=Path)
     memory_cli.register(commands)
     research_cli.register(commands)
     args = parser.parse_args()
+    if args.command == "serve":
+        try:
+            import uvicorn
+
+            from .api import create_app
+        except ImportError:
+            parser.error("Install the server extra with pip install -e '.[server]'")
+        try:
+            app = create_app(args.workspace, args.state, ui=args.ui)
+        except (OSError, ValueError) as error:
+            parser.error(redact_output(str(error)))
+        uvicorn.run(app, host="127.0.0.1", port=args.port)
+        return 0
     if args.command in {"memory", "research"}:
         try:
             module = memory_cli if args.command == "memory" else research_cli
@@ -103,36 +120,12 @@ def main() -> int:
         print(f"Cancellation requested for {args.run_id}")
     elif args.command == "history":
         print(redact_output(json.dumps(history, indent=2)))
-    elif args.command == "diff":
-        if history[-1]["state"] not in {"awaiting_approval", "complete"}:
-            parser.error("No verified diff")
-        print(
-            redact_output(
-                next(
-                    event["data"]["patch"]
-                    for event in history
-                    if event["state"] == "awaiting_approval"
-                )
-            ),
-            end="",
-        )
-    elif args.command == "approve":
-        if history[-1]["state"] != "awaiting_approval":
-            parser.error("Run is not awaiting approval")
-        artifact = history[-1]["data"]
-        patch = artifact["patch"].encode()
-        digest = hashlib.sha256(patch).hexdigest()
-        if digest != artifact["digest"]:
-            parser.error("Verified diff integrity check failed")
-        path = args.state / args.run_id / "repair.diff"
+    elif args.command in {"diff", "approve"}:
         try:
-            with path.open("xb") as stream:
-                stream.write(patch)
-        except FileExistsError:
-            if path.is_symlink() or not path.is_file() or path.read_bytes() != patch:
-                parser.error("Existing export does not match the verified diff")
-        journal.advance(
-            args.run_id, "complete", action="approved_patch_export", digest=digest
-        )
-        print(path)
+            if args.command == "diff":
+                print(redact_output(verified_patch(history)[0]), end="")
+            else:
+                print(approve(args.state, journal, args.run_id))
+        except (OSError, ValueError) as error:
+            parser.error(redact_output(str(error)))
     return 0
