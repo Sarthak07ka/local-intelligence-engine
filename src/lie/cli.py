@@ -83,7 +83,15 @@ def main() -> int:
     from . import bench_cli
 
     bench_cli.register(commands)
+    from .autodebug import cli as autodebug_cli
+
+    autodebug_cli.register(commands)
     args = parser.parse_args()
+    if args.command == "auto-debug":
+        try:
+            return autodebug_cli.run(args)
+        except (OSError, ValueError, RuntimeError) as error:
+            parser.error(redact_output(str(error)))
     if args.command == "bench":
         try:
             return bench_cli.run(args)

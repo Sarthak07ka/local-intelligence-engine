@@ -45,6 +45,19 @@ lie search fixtures/calculator 'combine two numbers' --embedding-model YOUR_EMBE
 
 Pause and cancellation take effect at safe boundaries. Resume uses the sealed baseline after interruption or pause. Workflow manifests coordinate separately isolated repairs with explicit dependencies.
 
+## Auto Debug a repository
+
+```sh
+lie auto-debug fixtures/autodebug/python_inventory --run-id demo-python
+lie auto-debug https://github.com/OWNER/PUBLIC_REPO --run-id demo-github --model qwen3:8b
+```
+
+`lie auto-debug` accepts a local folder or a public `https://github.com/owner/repo` URL, detects the language and test framework, reviews verified source chunks, proves candidate bugs with new failing tests, and fixes proven bugs one at a time on separate local branches. All tests run only in Docker; the original folder, existing tests, and unproven guesses are never modified or fixed. Defaults stop at 10 proven bugs, 30 minutes, 300,000 tokens, and 5 proof/fix attempts per bug. It prints a report and writes state, branches, reports, and JSONL evidence under `<state>/auto-debug/runs/<run-id>/`.
+
+The Python adapter completed a live Docker run (`live-python-1`: 2/5 planted bugs found, 1 fixed, 0 scored false alarms, 3 missed; one proof premise was semantically wrong). JavaScript/TypeScript completed a clean pipeline run (`live-typescript-3`: 1/5 found and fixed, 0 false alarms, 4 missed); earlier runs are kept in the record (`live-typescript-1`: 2/5 found, 1 fixed, 1 proven false alarm; `live-typescript-2`: wrong proof arithmetic). Recall is low. Java, Go, Rust, and C/C++ adapters are implemented and unit-tested only; their local Docker images are absent, images are never pulled (`--pull=never`), and dependency installs stay off without `--allow-install`. No images or tools were downloaded for Auto Debug; downloading them requires your approval.
+
+Use `scripts/score_autodebug_run.py <run-id> --fixture python_inventory` to score a run against ground truth without modifying it. Full design, safety rules, live results, and limitations are in [docs/auto-debug.md](docs/auto-debug.md).
+
 ## Open the workspace
 
 ```sh

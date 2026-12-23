@@ -1,0 +1,70 @@
+{
+  "fixture": "typescript_shop",
+  "language": "typescript",
+  "bugs": [
+    {
+      "id": "pricing-discount",
+      "file": "src/pricing.ts",
+      "line": 21,
+      "line_tolerance": 10,
+      "title": "Discount divides by 10 instead of 100",
+      "keywords": [
+        "discount",
+        "percent",
+        "100",
+        "10"
+      ]
+    },
+    {
+      "id": "cart-quantity",
+      "file": "src/cart.ts",
+      "line": 20,
+      "line_tolerance": 10,
+      "title": "Cart total ignores item quantity",
+      "keywords": [
+        "quantity",
+        "cart",
+        "total"
+      ]
+    },
+    {
+      "id": "stock-restock",
+      "file": "src/stock.ts",
+      "line": 16,
+      "line_tolerance": 10,
+      "title": "Restock subtracts instead of adding",
+      "keywords": [
+        "restock",
+        "subtract",
+        "add",
+        "stock"
+      ]
+    },
+    {
+      "id": "shipping-boundary",
+      "file": "src/shipping.ts",
+      "line": 16,
+      "line_tolerance": 10,
+      "title": "Free shipping boundary excludes exactly 5 kg",
+      "keywords": [
+        "shipping",
+        "threshold",
+        "5",
+        "boundary",
+        "free"
+      ]
+    },
+    {
+      "id": "catalog-low-stock",
+      "file": "src/catalog.ts",
+      "line": 84,
+      "line_tolerance": 14,
+      "title": "Low stock uses <= threshold instead of < threshold",
+      "keywords": [
+        "low stock",
+        "threshold",
+        "below"
+      ]
+    }
+  ]
+}

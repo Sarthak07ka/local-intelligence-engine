@@ -1,0 +1,46 @@
+{
+  "fixture": "python_inventory",
+  "language": "python",
+  "bugs": [
+    {
+      "id": "pricing-discount",
+      "file": "inventory/pricing.py",
+      "line": 17,
+      "line_tolerance": 10,
+      "title": "Discount divides by 10 instead of 100",
+      "keywords": ["discount", "percent", "100", "10"]
+    },
+    {
+      "id": "cart-quantity",
+      "file": "inventory/cart.py",
+      "line": 17,
+      "line_tolerance": 10,
+      "title": "Cart total ignores item quantity",
+      "keywords": ["quantity", "cart", "total"]
+    },
+    {
+      "id": "stock-restock",
+      "file": "inventory/stock.py",
+      "line": 14,
+      "line_tolerance": 10,
+      "title": "Restock subtracts instead of adding",
+      "keywords": ["restock", "subtract", "add", "stock"]
+    },
+    {
+      "id": "shipping-boundary",
+      "file": "inventory/shipping.py",
+      "line": 17,
+      "line_tolerance": 10,
+      "title": "Free shipping boundary excludes exactly 5 kg",
+      "keywords": ["shipping", "threshold", "5", "boundary", "free"]
+    },
+    {
+      "id": "catalog-low-stock",
+      "file": "inventory/catalog.py",
+      "line": 85,
+      "line_tolerance": 14,
+      "title": "Low stock uses <= threshold instead of < threshold",
+      "keywords": ["low stock", "threshold", "below"]
+    }
+  ]
+}
