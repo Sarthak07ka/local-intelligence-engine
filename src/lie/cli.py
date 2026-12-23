@@ -1,6 +1,7 @@
 """Command line entry point."""
 
 import argparse
+import asyncio
 import json
 import re
 from dataclasses import asdict
@@ -14,6 +15,7 @@ from .retrieval import search
 from .runtime import Runtime
 from .sandbox import DockerSandbox, redact_output
 from .store import Journal
+from .workflow import load_manifest, run_workflow
 from .workspace import read_source
 
 
@@ -43,6 +45,9 @@ def main() -> int:
     query.add_argument("repository", type=Path)
     query.add_argument("query")
     query.add_argument("--limit", type=int, choices=range(1, 65), default=8)
+    workflow = commands.add_parser("workflow")
+    workflow.add_argument("workspace", type=Path)
+    workflow.add_argument("manifest", type=Path)
     serve = commands.add_parser("serve")
     serve.add_argument("workspace", type=Path)
     serve.add_argument("--port", type=int, default=8349)
@@ -50,6 +55,15 @@ def main() -> int:
     memory_cli.register(commands)
     research_cli.register(commands)
     args = parser.parse_args()
+    if args.command == "workflow":
+        try:
+            result, passed = asyncio.run(
+                run_workflow(load_manifest(args.manifest), args.workspace, args.state)
+            )
+        except (OSError, ValueError) as error:
+            parser.error(redact_output(str(error)))
+        print(json.dumps(result, indent=2))
+        return 0 if passed else 1
     if args.command == "serve":
         try:
             import uvicorn

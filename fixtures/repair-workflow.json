@@ -1,0 +1,7 @@
+{
+  "concurrency": 2,
+  "tasks": [
+    {"id": "repair", "repository": "calculator", "goal": "Repair calculator addition", "fixture": true},
+    {"id": "repeat", "repository": "calculator", "goal": "Repeat the repair in a separate isolated run", "depends_on": ["repair"], "fixture": true}
+  ]
+}
