@@ -361,6 +361,7 @@ class OllamaModel:
         self.model = model.strip()
         self.base_url = _validate_base_url(base_url)
         self.timeout = float(timeout)
+        self.last_usage: dict[str, int] = {}
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             _RejectRedirects(),
@@ -417,4 +418,13 @@ class OllamaModel:
             "stream": False,
             "format": Proposal.model_json_schema(),
         }
-        return _parse_generate_response(self._post_json(payload))
+        self.last_usage = {}
+        body = self._post_json(payload)
+        proposal = _parse_generate_response(body)
+        envelope = json.loads(body)
+        self.last_usage = {
+            key: envelope[key]
+            for key in ("prompt_eval_count", "eval_count", "total_duration", "load_duration")
+            if type(envelope.get(key)) is int and envelope[key] >= 0
+        }
+        return proposal

@@ -2,6 +2,7 @@
 
 import fcntl
 import hashlib
+import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -13,7 +14,7 @@ from .gateway import LocalGateway
 from .model import Model
 from .remote import RemoteModel
 from .retrieval import search
-from .sandbox import TestResult, redact_output
+from .sandbox import DockerSandbox, TestResult, redact_output
 from .store import RECOVERABLE, Journal
 from .workspace import apply_proposal, read_source, unified_diff, write_snapshot
 
@@ -76,6 +77,7 @@ class Runtime:
                     "baselining",
                     files=len(original),
                     snapshot=patch_identity(original),
+                    execution=self.execution_metadata(),
                 )
                 return self.repair(run_id, root, original, goal, attempts, 1, set())
             except Exception as error:
@@ -170,6 +172,15 @@ class Runtime:
             ),
         )
 
+    def execution_metadata(self) -> dict:
+        if isinstance(self.sandbox, DockerSandbox):
+            return {
+                "runner": "docker",
+                "image": self.sandbox.image,
+                "command": self.sandbox.test_command,
+            }
+        return {"runner": type(self.sandbox).__name__}
+
     @staticmethod
     def select_context(original: dict[str, str], goal: str, locations: tuple[str, ...]):
         if sum(len(value.encode()) for value in original.values()) <= 64 * 1024:
@@ -229,9 +240,11 @@ class Runtime:
                     "diagnosing",
                     attempt=attempt,
                     output=redact_output(result.output),
+                    test_elapsed_seconds=result.elapsed_seconds,
                     context_paths=list(model_context),
                     **asdict(diagnosis),
                 )
+                proposal_start = time.monotonic()
                 proposal = self.model.propose(
                     goal, model_context, redact_output(result.output + feedback)
                 )
@@ -265,6 +278,7 @@ class Runtime:
                     patch=fingerprint,
                     plan=redact_output(proposal.plan),
                     hypothesis=redact_output(proposal.hypothesis),
+                    model_elapsed_seconds=time.monotonic() - proposal_start,
                     provider_attempts=(
                         self.model.last_attempts
                         if isinstance(self.model, (LocalGateway, RemoteModel))
@@ -293,6 +307,7 @@ class Runtime:
                         attempt=attempt,
                         tests=test_count(result.output),
                         returncode=result.returncode,
+                        test_elapsed_seconds=result.elapsed_seconds,
                         outcomes=outcomes,
                         output=redact_output(result.output),
                         patch=patch,
@@ -304,6 +319,7 @@ class Runtime:
                     "tested",
                     attempt=attempt,
                     returncode=result.returncode,
+                    test_elapsed_seconds=result.elapsed_seconds,
                     output=redact_output(result.output),
                     outcomes=outcomes,
                     patch=fingerprint,

@@ -1,9 +1,12 @@
 """Docker is the only production test executor."""
 
+import math
 import os
 import re
+import selectors
 import subprocess
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +18,7 @@ IMAGE = "python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01caf
 class TestResult:
     returncode: int
     output: str
+    elapsed_seconds: float | None = None
 
 
 class SandboxError(RuntimeError):
@@ -34,7 +38,12 @@ def redact_output(value: str) -> str:
 
 
 class DockerSandbox:
+    image = IMAGE
+    test_command = ("python", "-m", "unittest", "discover", "-v")
+
     def __init__(self, timeout: float = 45):
+        if not math.isfinite(timeout) or not 1 <= timeout <= 120:
+            raise ValueError("Sandbox timeout must be between one and 120 seconds")
         self.timeout = timeout
 
     def test(self, workspace: Path) -> TestResult:
@@ -74,13 +83,13 @@ class DockerSandbox:
             "--env",
             "HOME=/tmp",
             "--entrypoint",
-            "python",
-            IMAGE,
-            "-m",
-            "unittest",
-            "discover",
-            "-v",
+            "/usr/bin/timeout",
+            self.image,
+            "--kill-after=2s",
+            f"{self.timeout + 2:g}s",
+            *self.test_command,
         ]
+        start = time.monotonic()
         try:
             with tempfile.TemporaryFile() as output:
                 # Bound output written by the host Docker client too.
@@ -90,10 +99,7 @@ class DockerSandbox:
                     stderr=subprocess.STDOUT,
                 )
                 assert process.stdout is not None
-                import selectors
-                import time
-
-                deadline = time.monotonic() + self.timeout
+                deadline = start + self.timeout
                 with process.stdout, selectors.DefaultSelector() as selector:
                     selector.register(process.stdout, selectors.EVENT_READ)
                     while time.monotonic() < deadline:
@@ -105,11 +111,15 @@ class DockerSandbox:
                             code = process.wait(timeout=remaining)
                             output.seek(0)
                             log = redact_output(output.read().decode(errors="replace"))
+                            if code == 124:
+                                raise SandboxError(
+                                    "Docker command timed out in the container"
+                                )
                             if code in (125, 126, 127) or code < 0:
                                 raise SandboxError(
                                     f"Docker execution failed (exit {code}). Check the daemon and local image."
                                 )
-                            return TestResult(code, log)
+                            return TestResult(code, log, time.monotonic() - start)
                         if output.tell() + len(data) > 64 * 1024:
                             raise SandboxError("Docker command exceeded output limit")
                         output.write(data)

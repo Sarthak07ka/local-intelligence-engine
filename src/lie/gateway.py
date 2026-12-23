@@ -21,7 +21,7 @@ class LocalGateway:
                     "Choose a local model name without a namespace or cloud tag"
                 )
         self.adapters = tuple((name, factory(name)) for name in models)
-        self.last_attempts: list[dict[str, str]] = []
+        self.last_attempts: list[dict] = []
 
     def propose(self, goal: str, files: dict[str, str], failure: str) -> Proposal:
         self.last_attempts = []
@@ -31,6 +31,9 @@ class LocalGateway:
             except ModelError:
                 self.last_attempts.append({"model": name, "result": "provider_error"})
                 continue
-            self.last_attempts.append({"model": name, "result": "proposal"})
+            entry = {"model": name, "result": "proposal"}
+            if isinstance(adapter, OllamaModel):
+                entry["usage"] = adapter.last_usage
+            self.last_attempts.append(entry)
             return proposal
         raise ModelError("Configured local models failed to return a proposal")
